@@ -5,7 +5,6 @@
 )]
 
 use std::mem::size_of;
-use std::os::windows::process::CommandExt;
 use std::sync::{LazyLock, Mutex};
 
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
@@ -323,22 +322,36 @@ pub(super) fn run_apple_script(_src: &str) {
 }
 
 pub(super) fn run_shell_command(cmd: &str) {
-    super::run_to_end(shell_command(cmd), "shell command");
+    super::detach::run_script(shell_command(cmd), "shell command");
 }
 
-fn shell_command(cmd: &str) -> std::process::Command {
-    let mut command = std::process::Command::new("cmd");
+/// Error output for a program the agent starts, and where to read it: the
+/// agent's own stderr, as before.
+pub(super) fn error_output() -> (std::process::Stdio, &'static str) {
+    (std::process::Stdio::inherit(), "the agent's stderr")
+}
+
+/// Spawn a user program. Windows does not end a process with its parent, and
+/// the agent puts no job object around what it starts.
+pub(super) fn spawn_user_program(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    command.spawn()
+}
+
+fn shell_command(cmd: &str) -> super::detach::UserProgram {
+    let mut program = super::detach::user_program("cmd");
     // `args` would escape each `"` as `\"`, which `cmd.exe` does not understand:
     // a quoted command silently does nothing and still exits 0. `cmd.exe` strips
     // only the outer quotes added here and runs the rest as written, unless the
     // whole command is one executable name, like an unquoted path with spaces:
     // it keeps them then, which is why this can't use `/S`.
-    command.raw_arg(format!("/C \"{cmd}\""));
+    program.raw_arg(format!("/C \"{cmd}\""));
     // Without this flag `cmd.exe` allocates and briefly flashes a visible
     // console window, since the agent itself is a console-less GUI/background
     // process and the child would otherwise get one of its own.
-    command.creation_flags(CREATE_NO_WINDOW);
-    command
+    program.creation_flags(CREATE_NO_WINDOW);
+    program
 }
 
 fn post_click(button: MouseButton) {
@@ -747,7 +760,11 @@ mod tests {
         let comspec = std::env::var("ComSpec").expect("Windows sets ComSpec");
         let cmd = format!("\"{comspec}\" /c echo done> \"{}\"", marker.display());
 
-        let status = shell_command(&cmd).status().expect("cmd.exe must start");
+        let status = shell_command(&cmd)
+            .spawn()
+            .expect("cmd.exe must start")
+            .wait()
+            .expect("cmd.exe must exit");
         let written = std::fs::read_to_string(&marker).unwrap_or_default();
         std::fs::remove_dir_all(&dir).expect("temp dir must be removable");
 
@@ -767,12 +784,14 @@ mod tests {
         std::fs::copy(format!(r"{root}\System32\hostname.exe"), &exe)
             .expect("hostname.exe must be copyable");
 
-        let output = shell_command(&exe.display().to_string())
-            .output()
-            .expect("cmd.exe must start");
+        let status = shell_command(&exe.display().to_string())
+            .spawn()
+            .expect("cmd.exe must start")
+            .wait()
+            .expect("cmd.exe must exit");
         std::fs::remove_dir_all(&dir).expect("temp dir must be removable");
 
-        assert!(output.status.success());
+        assert!(status.success());
     }
 
     /// A key a layout can move must carry the scan code of the key that

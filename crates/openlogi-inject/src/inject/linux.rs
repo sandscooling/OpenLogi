@@ -510,9 +510,505 @@ pub(super) fn run_apple_script(_src: &str) {
 }
 
 pub(super) fn run_shell_command(cmd: &str) {
-    let mut command = std::process::Command::new("/bin/sh");
-    command.args(["-c", cmd]);
-    super::run_to_end(command, "shell command");
+    let mut program = super::detach::user_program("/bin/sh");
+    program.arg("-c").arg(cmd);
+    super::detach::run_script(program, "shell command");
+}
+
+/// Error output for a program the agent starts, and where to read it: a
+/// journal stream of its own, tagged `openlogi-run`. journald holds the other
+/// end, so the stream outlives the agent, and the program's output is no
+/// longer filed under the agent's name. Without journald it is the agent's
+/// own stderr, as before.
+pub(super) fn error_output() -> (Stdio, &'static str) {
+    match journal_stream("openlogi-run") {
+        Ok(stream) => (Stdio::from(stream), "journalctl --user -t openlogi-run"),
+        Err(error) => {
+            tracing::debug!(%error, "no journal stream for a started program");
+            (Stdio::inherit(), "the agent's stderr")
+        }
+    }
+}
+
+/// A journald stdout stream tagged `identifier`: what `sd_journal_stream_fd`
+/// opens, a connection to journald's stream socket that starts with the
+/// stream's settings, one per line: identifier, unit (none), priority (info),
+/// level prefix, and forwarding to syslog, kmsg and the console (all off).
+fn journal_stream(identifier: &str) -> io::Result<std::os::fd::OwnedFd> {
+    use std::io::Write as _;
+
+    let stream = std::os::unix::net::UnixStream::connect("/run/systemd/journal/stdout")?;
+    stream.shutdown(std::net::Shutdown::Read)?;
+    (&stream).write_all(format!("{identifier}\n\n6\n0\n0\n0\n0\n").as_bytes())?;
+    Ok(stream.into())
+}
+
+/// Whether this process runs as a systemd user service, per the
+/// `/proc/self/cgroup` text `cgroup`. Stopping such a service kills every
+/// process left in its cgroup, so a program the agent starts needs a scope of
+/// its own there.
+fn runs_as_user_service(cgroup: &str) -> bool {
+    cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .is_some_and(|path| {
+            let mut segments = path.trim_end().rsplit('/');
+            let unit = segments.next().unwrap_or_default();
+            unit.ends_with(".service") && segments.any(|segment| segment.starts_with("user@"))
+        })
+}
+
+static RUNS_AS_USER_SERVICE: LazyLock<bool> = LazyLock::new(|| {
+    std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|cgroup| runs_as_user_service(&cgroup))
+});
+
+/// How long the `StartTransientUnit` call may take. The wait for systemd to
+/// move the program then runs to the request's deadline.
+const SCOPE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long a program waits at the gate for its scope, whatever the bus
+/// does. Past it the program runs where it is.
+const SCOPE_WAIT: Duration = Duration::from_secs(2);
+
+static NEXT_SCOPE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the scope worker is doing. The worker is its only writer; a spawn
+/// reads it to decide whether a handshake is worth waiting for.
+#[derive(Debug, Default)]
+struct ScopeWorker {
+    /// The deadline of the request the worker is on, if any.
+    on_request_until: Option<Instant>,
+}
+
+impl ScopeWorker {
+    /// The worker took up a request whose program waits until `deadline`.
+    fn begin(&mut self, deadline: Instant) {
+        self.on_request_until = Some(deadline);
+    }
+
+    /// The worker finished its request.
+    fn end(&mut self) {
+        self.on_request_until = None;
+    }
+
+    /// Whether a program starting at `now` should skip the handshake: the
+    /// worker is still on a request whose program has stopped waiting, so a
+    /// new request would only time out behind it. Derived on every read, so
+    /// it ends the moment the worker finishes, and nothing can latch it.
+    fn stalled(&self, now: Instant) -> bool {
+        self.on_request_until.is_some_and(|until| now >= until)
+    }
+}
+
+static SCOPE_STATE: Mutex<ScopeWorker> = Mutex::new(ScopeWorker {
+    on_request_until: None,
+});
+
+fn scope_state() -> std::sync::MutexGuard<'static, ScopeWorker> {
+    SCOPE_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// One program waiting at the gate for its scope.
+struct ScopeRequest {
+    pid: u32,
+    program: std::ffi::OsString,
+    /// When the program stops waiting; the worker skips a request past it.
+    deadline: Instant,
+    done: mpsc::Sender<()>,
+}
+
+/// The one thread that talks to systemd about scopes. It owns the session
+/// bus connection, made on its first request, so neither connecting nor a
+/// call can hold a spawn: a requester waits [`SCOPE_WAIT`] at most, and a
+/// wedged bus holds this one thread, not one per program.
+static SCOPE_WORKER: LazyLock<Option<mpsc::Sender<ScopeRequest>>> = LazyLock::new(|| {
+    let (requests, queue) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("openlogi-scopes".into())
+        .spawn(move || serve_scopes(&queue))
+        .map_err(|error| tracing::warn!(%error, "no thread for program scopes"))
+        .ok()
+        .map(|_| requests)
+});
+
+fn serve_scopes(queue: &mpsc::Receiver<ScopeRequest>) {
+    let mut bus: Option<DbusConn> = None;
+    for request in queue {
+        if Instant::now() >= request.deadline {
+            // Its program already went on without a scope.
+            continue;
+        }
+        scope_state().begin(request.deadline);
+        if bus.is_none() {
+            bus = zbus::blocking::connection::Builder::session()
+                .and_then(|builder| builder.method_timeout(SCOPE_TIMEOUT).build())
+                .map_err(|e| {
+                    tracing::warn!("D-Bus session bus unavailable for program scopes: {e}");
+                })
+                .ok();
+        }
+        // Connecting may have taken past the deadline: the program has
+        // gone on, and its pid must not be moved after the fact.
+        let result = if Instant::now() >= request.deadline {
+            Err("the program stopped waiting before the bus answered".to_owned())
+        } else {
+            bus.as_ref().map_or_else(
+                || Err("no D-Bus session bus".to_owned()),
+                |bus| start_scope(bus, request.pid, &request.program, request.deadline),
+            )
+        };
+        scope_state().end();
+        if let Err(error) = result {
+            tracing::warn!(
+                pid = request.pid,
+                program = %request.program.to_string_lossy(),
+                %error,
+                "could not give a started program a scope of its own; it stops with the agent"
+            );
+        }
+        let _ = request.done.send(());
+    }
+}
+
+/// Spawn a user program so that nothing of the agent's reaches it.
+///
+/// In the forked child, before `exec`:
+///
+/// - every descriptor past stdio is marked close-on-exec, so one a library
+///   opened without the flag does not leak into the program. Marked, not
+///   closed: std reports a failed `exec` over a close-on-exec pipe of its
+///   own, which must stay open until the `exec`;
+/// - when the agent runs as a user service, the child reports its pid and
+///   waits until a helper thread has moved it into a scope of its own
+///   ([`ScopeEntry`]). Everything the program forks, from its first
+///   instruction on, is then born in that scope.
+///
+/// The hook then makes the `exec` itself with `execve` and returns its
+/// error, so `spawn` reports the kernel's own verdict on the program. std's
+/// `exec` after a `pre_exec` hook is `execvp`, and glibc's `execvp` runs a
+/// file the kernel refuses with `ENOEXEC` under `/bin/sh` instead of
+/// failing: a data file with an execute bit would then "start", and the
+/// caller would never fall through to the opener.
+#[expect(
+    unsafe_code,
+    reason = "pre_exec is unsafe; the hook marks descriptors close-on-exec, runs the scope handshake and execs"
+)]
+pub(super) fn spawn_user_program(command: &mut Command) -> io::Result<Child> {
+    let image = ExecImage::new(command)?;
+    let entry = if *RUNS_AS_USER_SERVICE && !scope_state().stalled(Instant::now()) {
+        ScopeEntry::prepare(command.get_program())
+            .map_err(|error| {
+                tracing::warn!(%error, "no scope for a started program; it stops with the agent");
+            })
+            .ok()
+    } else {
+        None
+    };
+    let gate = entry.as_ref().map(ScopeEntry::fds);
+    // SAFETY: the closure runs in the forked child between `fork` and
+    // `exec`, where only async-signal-safe calls are allowed. It makes only
+    // the `close_range`, `close`, `getpid`, `write`, `read` and `execve`
+    // system calls and reads `errno`; it allocates nothing and takes no lock.
+    // The pointers `execve` gets come from `image`, which the closure owns.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(command, move || {
+            // Capture the whole image, which is `Send` and `Sync`, rather
+            // than its pointer fields one by one.
+            let image = &image;
+            // Linux 5.11 and later; an older kernel refuses it, which leaves
+            // std's own close-on-exec descriptors as the only guard.
+            libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            );
+            if let Some((child_end, agent_end)) = gate {
+                // The fork copied the agent's end too. Closed here, it is
+                // the helper's alone, and the read below ends if the helper
+                // or the agent dies before answering.
+                libc::close(agent_end);
+                let pid = std::process::id().to_ne_bytes();
+                let sent =
+                    retry_interrupted(|| libc::write(child_end, pid.as_ptr().cast(), pid.len()));
+                // A helper that got the pid answers with one byte, or ends
+                // the stream when it gives up; either way the child goes on.
+                if sent == 4 {
+                    let mut release = [0_u8; 1];
+                    retry_interrupted(|| libc::read(child_end, release.as_mut_ptr().cast(), 1));
+                }
+            }
+            libc::execve(
+                image.path.as_ptr(),
+                image.argv.as_ptr(),
+                image.envp.as_ptr(),
+            );
+            // Only a failed `execve` returns; std hands its error to `spawn`.
+            Err(io::Error::last_os_error())
+        });
+    }
+    let spawned = command.spawn();
+    if let Some(entry) = entry {
+        entry.finish();
+    }
+    spawned
+}
+
+/// What `execve` needs for a command, built before the fork because the
+/// forked child must not allocate: the program's path, and its argument and
+/// environment vectors, each ending in a null pointer.
+///
+/// It reads the command through `Command`'s getters, which cannot see
+/// everything a `Command` may hold, so these are not honoured: `env_clear`,
+/// an `arg0` (`argv[0]` is always the program as named), and a `PATH` set
+/// with `env` (a bare name is looked up on the agent's `PATH`). The lookup
+/// takes the first file on `PATH` with any execute bit, where `execvp`
+/// would also skip one this user may not run. No caller in this crate does
+/// any of that; a debug build checks the `PATH` case.
+struct ExecImage {
+    path: std::ffi::CString,
+    argv: Vec<*const libc::c_char>,
+    envp: Vec<*const libc::c_char>,
+    /// The strings `argv` and `envp` point into. A `CString` keeps its bytes
+    /// on the heap, so moving this vector moves none of them.
+    _strings: Vec<std::ffi::CString>,
+}
+
+#[expect(
+    unsafe_code,
+    reason = "ExecImage's pointers point into its own strings"
+)]
+// SAFETY: the raw pointers point into `CString`s the same value owns and
+// never mutates, so sending it is no different from sending those strings.
+unsafe impl Send for ExecImage {}
+
+#[expect(
+    unsafe_code,
+    reason = "ExecImage's pointers point into its own strings"
+)]
+// SAFETY: as for `Send`: nothing in an `ExecImage` is mutated after `new`.
+unsafe impl Sync for ExecImage {}
+
+impl ExecImage {
+    fn new(command: &Command) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let c_string = |text: &std::ffi::OsStr| {
+            std::ffi::CString::new(text.as_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a program, argument or environment variable holds a nul byte",
+                )
+            })
+        };
+        let program = command.get_program();
+        debug_assert!(
+            command.get_envs().all(|(key, _)| key != "PATH"),
+            "a PATH set on the command is not used to find the program"
+        );
+        let path = if program.as_bytes().contains(&b'/') {
+            c_string(program)?
+        } else {
+            let found = program
+                .to_str()
+                .and_then(on_path)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            c_string(found.as_os_str())?
+        };
+
+        let mut strings = std::iter::once(program)
+            .chain(command.get_args())
+            .map(c_string)
+            .collect::<io::Result<Vec<_>>>()?;
+        let arg_count = strings.len();
+        let mut environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString> =
+            std::env::vars_os().collect();
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(value) => environment.insert(key.to_owned(), value.to_owned()),
+                None => environment.remove(key),
+            };
+        }
+        for (key, value) in environment {
+            let mut entry = key;
+            entry.push("=");
+            entry.push(value);
+            strings.push(c_string(&entry)?);
+        }
+
+        let pointers: Vec<*const libc::c_char> = strings.iter().map(|s| s.as_ptr()).collect();
+        let (arg_pointers, env_pointers) = pointers.split_at(arg_count);
+        let terminated = |part: &[*const libc::c_char]| {
+            part.iter()
+                .copied()
+                .chain(std::iter::once(std::ptr::null()))
+                .collect()
+        };
+        Ok(Self {
+            path,
+            argv: terminated(arg_pointers),
+            envp: terminated(env_pointers),
+            _strings: strings,
+        })
+    }
+}
+
+/// Repeat a system call while a signal interrupts it.
+fn retry_interrupted(mut call: impl FnMut() -> isize) -> isize {
+    loop {
+        let result = call();
+        if result >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return result;
+        }
+    }
+}
+
+/// The agent's half of the handshake that moves a starting program into a
+/// scope of its own before it runs: a socket pair whose child end the forked
+/// child reports its pid on, and the helper thread that answers it.
+struct ScopeEntry {
+    child_end: std::os::unix::net::UnixStream,
+    /// The helper's end, by number only: the forked child closes its copy.
+    /// The helper holds it open until the spawn has returned.
+    agent_fd: std::os::fd::RawFd,
+    helper: std::thread::JoinHandle<()>,
+}
+
+impl ScopeEntry {
+    fn prepare(program: &std::ffi::OsStr) -> io::Result<Self> {
+        use std::os::fd::AsRawFd as _;
+
+        let (agent_end, child_end) = std::os::unix::net::UnixStream::pair()?;
+        let agent_fd = agent_end.as_raw_fd();
+        let program = program.to_owned();
+        let helper = std::thread::Builder::new()
+            .name("openlogi-scope".into())
+            .spawn(move || serve_scope(&agent_end, program))?;
+        Ok(Self {
+            child_end,
+            agent_fd,
+            helper,
+        })
+    }
+
+    /// The child's end and the agent's end, for the forked child.
+    fn fds(&self) -> (std::os::fd::RawFd, std::os::fd::RawFd) {
+        use std::os::fd::AsRawFd as _;
+        (self.child_end.as_raw_fd(), self.agent_fd)
+    }
+
+    /// Once the spawn has returned: close the agent's copy of the child's
+    /// end, so a spawn that never forked ends the helper's read, and wait for
+    /// the helper. A child that ran has already been answered.
+    fn finish(self) {
+        drop(self.child_end);
+        let _ = self.helper.join();
+    }
+}
+
+/// Answer one child at the gate: read its pid, ask the scope worker for a
+/// scope, and release the child once the worker is done or [`SCOPE_WAIT`]
+/// has passed, whichever comes first.
+fn serve_scope(agent_end: &std::os::unix::net::UnixStream, program: std::ffi::OsString) {
+    use std::io::{Read as _, Write as _};
+
+    let mut pid = [0_u8; 4];
+    if (&*agent_end).read_exact(&mut pid).is_err() {
+        // No child reached the handshake: the spawn failed before `fork`.
+        return;
+    }
+    let pid = u32::from_ne_bytes(pid);
+    if let Some(worker) = SCOPE_WORKER.as_ref() {
+        let (done, finished) = mpsc::channel();
+        let deadline = Instant::now() + SCOPE_WAIT;
+        let request = ScopeRequest {
+            pid,
+            program,
+            deadline,
+            done,
+        };
+        if worker.send(request).is_ok()
+            && finished
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_err()
+        {
+            tracing::warn!(
+                pid,
+                "systemd gave no scope in time; the program starts without one"
+            );
+        }
+    }
+    let _ = (&*agent_end).write_all(&[1]);
+}
+
+/// Put `pid` into a new transient scope under `app.slice`, as a desktop
+/// launcher does, and wait until systemd has moved it there, giving up at
+/// `deadline`, when the program stops waiting for it.
+fn start_scope(
+    bus: &DbusConn,
+    pid: u32,
+    program: &std::ffi::OsStr,
+    deadline: Instant,
+) -> Result<(), String> {
+    use zbus::zvariant::Value;
+
+    let unit = format!(
+        "app-openlogi-{pid}-{}-{}.scope",
+        std::process::id(),
+        NEXT_SCOPE.fetch_add(1, Ordering::Relaxed)
+    );
+    let properties: Vec<(&str, Value<'_>)> = vec![
+        ("PIDs", Value::from(vec![pid])),
+        ("Slice", Value::from("app.slice")),
+        ("CollectMode", Value::from("inactive-or-failed")),
+        (
+            "Description",
+            Value::from(format!(
+                "Started by OpenLogi: {}",
+                program.to_string_lossy()
+            )),
+        ),
+    ];
+    let aux: Vec<(&str, Vec<(&str, Value<'_>)>)> = Vec::new();
+    bus.call_method(
+        Some("org.freedesktop.systemd1"),
+        "/org/freedesktop/systemd1",
+        Some("org.freedesktop.systemd1.Manager"),
+        "StartTransientUnit",
+        &(unit.as_str(), "fail", properties, aux),
+    )
+    .map_err(|error| error.to_string())?;
+    // The call returns once the start job is queued; the move happens when
+    // the job runs, and the child must not run before it.
+    let cgroup = format!("/proc/{pid}/cgroup");
+    let suffix = format!("/{unit}");
+    loop {
+        match std::fs::read_to_string(&cgroup) {
+            Ok(text) if text.lines().any(|line| line.trim_end().ends_with(&suffix)) => {
+                return Ok(());
+            }
+            Ok(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            Ok(_) => return Err(format!("not moved into {unit} before the program went on")),
+            Err(error) => return Err(format!("cannot read {cgroup}: {error}")),
+        }
+    }
+}
+
+/// Hand `target` to the desktop's opener, `xdg-open`, started like any other
+/// user program. `false` when `xdg-open` cannot start, so the caller falls
+/// back to the `opener` crate's bundled copy.
+pub(super) fn open_with_desktop(target: &str) -> bool {
+    let mut program = super::detach::user_program("xdg-open");
+    program.arg(target);
+    match super::detach::launch(program, "opener") {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::debug!(%error, "xdg-open could not start");
+            false
+        }
+    }
 }
 
 /// Settle time after creating the uinput device, before its first emit.
@@ -1554,20 +2050,10 @@ fn launch_entry_with(entry: &Path, find: impl Fn(&str) -> Option<PathBuf>) -> bo
         let Some(program) = find(launcher) else {
             continue;
         };
-        match std::process::Command::new(&program)
-            .arg(verb)
-            .arg(entry)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return true;
-            }
+        let mut launch = super::detach::user_program(&program);
+        launch.arg(verb).arg(entry);
+        match super::detach::launch(launch, "desktop-entry launcher") {
+            Ok(()) => return true,
             Err(error) => tracing::warn!(
                 %error,
                 launcher = %program.display(),
@@ -1627,18 +2113,8 @@ enum Spawn {
 fn spawn_first(candidates: impl IntoIterator<Item = PathBuf>) -> Spawn {
     let mut outcome = Spawn::PermissionDenied;
     for program in candidates {
-        match std::process::Command::new(&program)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return Spawn::Started(program);
-            }
+        match super::detach::launch(super::detach::user_program(&program), "application") {
+            Ok(()) => return Spawn::Started(program),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 tracing::warn!(
                     %error,
@@ -1677,8 +2153,8 @@ fn spawn_first(candidates: impl IntoIterator<Item = PathBuf>) -> Spawn {
 /// the opener.
 ///
 /// The spawn runs on the calling thread so its result decides the return
-/// value; only the wait is detached, because a long-lived GUI app would
-/// otherwise linger as a zombie for the agent's whole lifetime.
+/// value; [`super::detach::launch`] moves the program out of the agent's
+/// reach and reaps it in the background.
 ///
 /// `Command::spawn` reports a failed `exec` — the target is not executable by
 /// this user, is not a valid binary, or vanished between the check and the
@@ -1717,13 +2193,14 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::{
-        HELPER_PREFIXES, KEY_CAPABILITIES, Launch, MediaQueue, MprisBus, ScrollOutput, Spawn,
-        action_scroll, capture_region_mods, classify, combo, desktop_switch_mods, find_entry_in,
-        generic_linux_lock_fallback_chord, hid_usage_to_linux, hyprland_helper,
-        hyprland_lock_fallback_chord, hyprland_lock_helper, hyprland_session_from_signature,
-        is_executable, key_ev, key_phase_events, launch_entry_with, launch_program,
-        modifiers_to_keycodes, on_path, pick_player, rel_ev, resolve_allowlisted_under,
-        scroll_events, spawn_first, syn, try_mpris_command, unheld_modifiers, wait_with_retry,
+        HELPER_PREFIXES, KEY_CAPABILITIES, Launch, MediaQueue, MprisBus, RUNS_AS_USER_SERVICE,
+        ScrollOutput, Spawn, action_scroll, capture_region_mods, classify, combo,
+        desktop_switch_mods, find_entry_in, generic_linux_lock_fallback_chord, hid_usage_to_linux,
+        hyprland_helper, hyprland_lock_fallback_chord, hyprland_lock_helper,
+        hyprland_session_from_signature, is_executable, key_ev, key_phase_events,
+        launch_entry_with, launch_program, modifiers_to_keycodes, on_path, pick_player, rel_ev,
+        resolve_allowlisted_under, runs_as_user_service, scroll_events, spawn_first, syn,
+        try_mpris_command, unheld_modifiers, wait_with_retry,
     };
     use crate::inject::{HeldChordKind, HeldOutput, KeyPhase};
 
@@ -2591,5 +3068,239 @@ mod tests {
                 "XDG_CURRENT_DESKTOP={desktop:?}"
             );
         }
+    }
+
+    /// Stopping a user service kills its whole cgroup, so a program started
+    /// from one needs a scope of its own; started from anywhere else it does
+    /// not.
+    #[test]
+    fn only_a_user_service_needs_a_scope_for_its_programs() {
+        let user = "/user.slice/user-1000.slice/user@1000.service";
+        let cases = [
+            (
+                format!("0::{user}/app.slice/openlogi-agent.service\n"),
+                true,
+            ),
+            // Hybrid hierarchy: the unified line is the one that counts.
+            (
+                format!("1:name=systemd:/x\n0::{user}/app.slice/openlogi-agent.service\n"),
+                true,
+            ),
+            (
+                format!("0::{user}/app.slice/app-org.kde.konsole-12.scope\n"),
+                false,
+            ),
+            // The user manager itself, and a system service.
+            (format!("0::{user}\n"), false),
+            (
+                "0::/system.slice/openlogi-agent.service\n".to_owned(),
+                false,
+            ),
+            // No unified line at all.
+            (
+                format!("1:name=systemd:{user}/app.slice/a.service\n"),
+                false,
+            ),
+            (String::new(), false),
+        ];
+        for (cgroup, expected) in cases {
+            assert_eq!(runs_as_user_service(&cgroup), expected, "{cgroup:?}");
+        }
+    }
+
+    /// The program the agent starts shares no descriptor with it beyond
+    /// stdio, even one the agent opened without close-on-exec, its stderr is
+    /// its own journal stream when journald runs (the agent's otherwise),
+    /// and it leads its own process group.
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "dup(2) makes the inheritable descriptor the test needs; std only makes close-on-exec ones"
+    )]
+    fn a_started_program_inherits_no_agent_descriptor() {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+        let dir = TempDir::new("inherit");
+        let held_path = dir.0.join("held-by-the-agent");
+        let file = std::fs::File::create(&held_path).unwrap();
+        // SAFETY: `file` is open for the duration of the call; `dup` returns
+        // a new descriptor without close-on-exec, or -1.
+        let raw = unsafe { libc::dup(file.as_raw_fd()) };
+        assert!(raw > 2, "dup failed");
+        // SAFETY: `raw` is a fresh descriptor this test alone owns.
+        let inheritable = unsafe { OwnedFd::from_raw_fd(raw) };
+        let held = std::fs::read_link(format!("/proc/self/fd/{raw}")).unwrap();
+        assert_eq!(held, held_path);
+
+        let mut program = super::super::detach::user_program("/bin/sleep");
+        program.arg("30");
+        let mut child = program.spawn().unwrap();
+        let proc_dir = PathBuf::from(format!("/proc/{}", child.id()));
+        // What each of the child's descriptors resolves to. The program may
+        // open and close files of its own while it starts (its loader, its
+        // locale), so a descriptor can vanish between the listing and the
+        // read; only the agent's file must never be among them.
+        let links: Vec<(String, PathBuf)> = std::fs::read_dir(proc_dir.join("fd"))
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let link = std::fs::read_link(entry.path()).ok()?;
+                Some((entry.file_name().to_string_lossy().into_owned(), link))
+            })
+            .collect();
+        let child_stderr = std::fs::read_link(proc_dir.join("fd/2")).unwrap();
+        let own_stderr = std::fs::read_link("/proc/self/fd/2").unwrap();
+        let stat = std::fs::read_to_string(proc_dir.join("stat")).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(inheritable);
+
+        assert!(
+            links.iter().all(|(_, link)| *link != held),
+            "the agent's descriptor crossed the exec: {links:?}"
+        );
+        for stdio in ["0", "1", "2"] {
+            assert!(
+                links.iter().any(|(fd, _)| fd == stdio),
+                "fd {stdio} missing: {links:?}"
+            );
+        }
+        if Path::new("/run/systemd/journal/stdout").exists() {
+            assert!(
+                child_stderr.to_string_lossy().starts_with("socket:") && child_stderr != own_stderr,
+                "stderr is a journal stream of its own: {child_stderr:?}"
+            );
+        } else {
+            assert_eq!(
+                child_stderr, own_stderr,
+                "without journald stderr is the agent's"
+            );
+        }
+        // Fields after the command name: state, ppid, pgrp, session.
+        let fields: Vec<&str> = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .collect();
+        assert_eq!(fields[2], child.id().to_string(), "process group");
+    }
+
+    /// A spawn skips the handshake only while the scope worker is still on
+    /// a request whose program stopped waiting, and never once the worker is
+    /// done: the state is derived from the worker's own record, so a timeout
+    /// elsewhere cannot latch it.
+    #[test]
+    fn the_scope_worker_stalls_only_while_it_holds_a_lapsed_request() {
+        let start = std::time::Instant::now();
+        let deadline = start + super::SCOPE_WAIT;
+        let mut worker = super::ScopeWorker::default();
+        assert!(!worker.stalled(start), "idle");
+        assert!(!worker.stalled(deadline), "idle, any time");
+
+        worker.begin(deadline);
+        assert!(
+            !worker.stalled(start),
+            "on a request its program still waits for"
+        );
+        assert!(worker.stalled(deadline), "its program stopped waiting");
+        assert!(worker.stalled(deadline + super::SCOPE_WAIT), "still on it");
+
+        worker.end();
+        assert!(!worker.stalled(deadline), "done: no longer stalled");
+        assert!(
+            !worker.stalled(deadline + super::SCOPE_WAIT),
+            "nothing latched"
+        );
+
+        // A later request starts its own clock.
+        let next = deadline + super::SCOPE_WAIT;
+        worker.begin(next);
+        assert!(!worker.stalled(deadline + std::time::Duration::from_millis(1)));
+        assert!(worker.stalled(next));
+    }
+
+    /// A session bus that accepts and never answers must not hold a spawn
+    /// past the gate's wait, and must not hold the next spawns at all. Needs
+    /// a user service and a silent socket as the bus:
+    ///
+    /// ```text
+    /// systemd-run --user --wait --pipe \
+    ///     -E DBUS_SESSION_BUS_ADDRESS=unix:path=<silent socket> -- <test binary> \
+    ///     --ignored --exact inject::linux::tests::a_wedged_bus_does_not_hold_spawns --nocapture
+    /// ```
+    #[test]
+    #[ignore = "needs a systemd user service and a silent session bus"]
+    fn a_wedged_bus_does_not_hold_spawns() {
+        assert!(
+            *RUNS_AS_USER_SERVICE,
+            "run this test under systemd-run --user --wait"
+        );
+        let timings: Vec<std::time::Duration> = (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let mut child = super::super::detach::user_program("/bin/true")
+                    .spawn()
+                    .unwrap();
+                let took = started.elapsed();
+                assert!(child.wait().unwrap().success());
+                took
+            })
+            .collect();
+        println!("spawn times: {timings:?}");
+        assert!(timings[0] < super::SCOPE_WAIT + std::time::Duration::from_millis(500));
+        for later in &timings[1..] {
+            assert!(
+                *later < std::time::Duration::from_millis(500),
+                "{timings:?}"
+            );
+        }
+    }
+
+    /// A program that forks on its first instruction keeps that child in its
+    /// own scope: it enters the scope before `exec`, so stopping the agent's
+    /// service reaches neither. Needs a user service around it, so run it as
+    ///
+    /// ```text
+    /// systemd-run --user --wait --pipe -- <test binary> --ignored --exact \
+    ///     inject::linux::tests::a_program_that_forks_at_once_keeps_its_child_in_its_scope --nocapture
+    /// ```
+    ///
+    /// then check that the two printed pids outlive the service.
+    #[test]
+    #[ignore = "needs a systemd user service around the test process"]
+    fn a_program_that_forks_at_once_keeps_its_child_in_its_scope() {
+        assert!(
+            *RUNS_AS_USER_SERVICE,
+            "run this test under systemd-run --user --wait"
+        );
+        let own = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+        let mut program = super::super::detach::user_program("/bin/sh");
+        program.arg("-c").arg("sleep 20 & exec sleep 21");
+        let child = program.spawn().unwrap();
+        let pid = child.id();
+        let children = format!("/proc/{pid}/task/{pid}/children");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let forked: u32 = loop {
+            let list = std::fs::read_to_string(&children).unwrap();
+            if let Some(first) = list.split_whitespace().next() {
+                break first.parse().unwrap();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the shell never forked"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let cgroup = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        let (child_cgroup, forked_cgroup) = (cgroup(pid), cgroup(forked));
+        println!("service cgroup: {}", own.trim());
+        println!("program {pid} cgroup: {}", child_cgroup.trim());
+        println!("forked child {forked} cgroup: {}", forked_cgroup.trim());
+        assert!(child_cgroup.contains("/app-openlogi-"), "{child_cgroup}");
+        assert_eq!(forked_cgroup, child_cgroup);
+        assert_ne!(child_cgroup, own);
+        // Left running on purpose: the service's stop must not reach them.
+        drop(child);
     }
 }

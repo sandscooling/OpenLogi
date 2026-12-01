@@ -661,15 +661,29 @@ fn combo_flags(combo: &KeyCombo) -> CGEventFlags {
 }
 
 pub(super) fn run_apple_script(src: &str) {
-    let mut command = std::process::Command::new("/usr/bin/osascript");
-    command.args(["-e", src]);
-    super::run_to_end(command, "AppleScript");
+    let mut program = super::detach::user_program("/usr/bin/osascript");
+    program.arg("-e").arg(src);
+    super::detach::run_script(program, "AppleScript");
 }
 
 pub(super) fn run_shell_command(cmd: &str) {
-    let mut command = std::process::Command::new("/bin/sh");
-    command.args(["-c", cmd]);
-    super::run_to_end(command, "shell command");
+    let mut program = super::detach::user_program("/bin/sh");
+    program.arg("-c").arg(cmd);
+    super::detach::run_script(program, "shell command");
+}
+
+/// Error output for a program the agent starts, and where to read it: the
+/// agent's own stderr, as before.
+pub(super) fn error_output() -> (std::process::Stdio, &'static str) {
+    (std::process::Stdio::inherit(), "the agent's stderr")
+}
+
+/// Spawn a user program. Its own process group, set by the caller, already
+/// keeps it out of launchd's teardown of the agent's job.
+pub(super) fn spawn_user_program(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    command.spawn()
 }
 
 /// Post a media/system key event (play/pause, track navigation, volume).

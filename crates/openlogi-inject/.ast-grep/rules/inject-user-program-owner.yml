@@ -1,0 +1,40 @@
+# Owner: openlogi_inject::inject::detach::user_program. A program an action
+# names (a shell command, an AppleScript, an application, a desktop-entry
+# launcher, xdg-open) starts there, with null stdin and stdout, its own
+# process group, the platform's error output and, on Linux, a systemd scope
+# of its own, then runs through detach::run_script or detach::launch.
+id: inject-user-program-owner
+language: rust
+severity: error
+message: Start a program an action names with detach::user_program (inject/detach.rs) and run it with detach::run_script or detach::launch; a bare Command here leaves it in the agent's process group and cgroup, so restarting the agent kills it.
+note: |
+  A Chrome started by RunShellCommand inherited the agent's stderr, process
+  group and (on Linux) the service the agent runs in; `systemctl --user
+  restart openlogi-agent` kills everything left in that cgroup, and launchd
+  kills a job's whole process group on macOS. The allowed exceptions are
+  system helpers the agent itself drives and waits for, never a user's
+  program: Hyprland's hyprctl (run_fixed_argv, wait_with_retry) and macOS
+  pmset (sleep_system). See "Single source of truth" in AGENTS.md.
+files:
+  - crates/openlogi-inject/src/**/*.rs
+ignores:
+  - crates/openlogi-inject/src/inject/detach.rs
+rule:
+  kind: call_expression
+  any:
+    - pattern: Command::new($$$ARGS)
+    - pattern: std::process::Command::new($$$ARGS)
+  not:
+    any:
+      - inside:
+          kind: mod_item
+          has:
+            field: name
+            regex: '^tests$'
+          stopBy: end
+      - inside:
+          kind: function_item
+          has:
+            field: name
+            regex: '^(run_fixed_argv|wait_with_retry|sleep_system)$'
+          stopBy: end
