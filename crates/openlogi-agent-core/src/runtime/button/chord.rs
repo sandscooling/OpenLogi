@@ -254,7 +254,7 @@ impl ButtonState {
         // The action follows a HID++ member when there is one, since only
         // that source knows which device it came from.
         let source = match &press.token.key.source {
-            ButtonSource::OsHook(_) => open.token.key.source.clone(),
+            ButtonSource::OsHook(..) => open.token.key.source.clone(),
             hidpp @ ButtonSource::Hidpp(_) => hidpp.clone(),
         };
         Some(ActivePress {

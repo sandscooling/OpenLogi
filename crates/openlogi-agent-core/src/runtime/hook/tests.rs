@@ -96,7 +96,12 @@ fn press_transition_truth_table() {
     let phases = || {
         [
             (held(token(1, ButtonId::Back)), Suppress),
-            (PressPhase::Suppressed, Suppress),
+            (
+                PressPhase::Suppressed {
+                    press: token(2, ButtonId::Forward),
+                },
+                Suppress,
+            ),
             (PressPhase::Diverted(DivertedPress::Echo), Suppress),
             (
                 PressPhase::Diverted(DivertedPress::OtherDevice),
@@ -241,7 +246,12 @@ fn begin_is_first_wins_while_a_hold_is_active() {
         "a second press must not hijack the active hold"
     );
     // The refused press takes the single-action path instead.
-    presses.press(ButtonId::Forward, PressPhase::Suppressed);
+    presses.press(
+        ButtonId::Forward,
+        PressPhase::Suppressed {
+            press: token(2, ButtonId::Forward),
+        },
+    );
 
     assert_eq!(
         presses.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0),
@@ -249,7 +259,7 @@ fn begin_is_first_wins_while_a_hold_is_active() {
     );
     assert!(matches!(
         presses.release(ButtonId::Forward),
-        Some(PressPhase::Suppressed)
+        Some(PressPhase::Suppressed { .. })
     ));
     assert_eq!(
         ended_hold(presses.release(ButtonId::Back)),
@@ -276,7 +286,12 @@ fn end_matches_the_held_button_and_returns_its_token() {
 fn an_interrupt_ends_the_hold_before_it_commits_a_phantom_swipe() {
     let mut presses = ButtonPresses::default();
     presses.press(ButtonId::Back, held_for_swipe(token(1, ButtonId::Back)));
-    presses.press(ButtonId::Forward, PressPhase::Suppressed);
+    presses.press(
+        ButtonId::Forward,
+        PressPhase::Suppressed {
+            press: token(2, ButtonId::Forward),
+        },
+    );
     presses.interrupt();
 
     assert_eq!(presses.accumulate(GESTURE_SWIPE_THRESHOLD + 10, 0), None);
@@ -286,8 +301,48 @@ fn an_interrupt_ends_the_hold_before_it_commits_a_phantom_swipe() {
     );
     assert!(matches!(
         presses.release(ButtonId::Forward),
-        Some(PressPhase::Suppressed)
+        Some(PressPhase::Suppressed { .. })
     ));
+}
+
+/// A repeated down replaces the suppressed phase, and losing the attribution
+/// returns that replacement's token rather than an earlier press.
+#[test]
+fn invalidating_a_suppressed_press_returns_its_token() {
+    let mut presses = ButtonPresses::default();
+    let device = EventDevice {
+        vendor_id: Some(0x046d),
+        ..EventDevice::default()
+    };
+    let first = token(4, ButtonId::Back);
+    presses.press_at(
+        ButtonId::Back,
+        Some(&device),
+        PressPhase::Suppressed {
+            press: first.clone(),
+        },
+    );
+    let replacement = token(5, ButtonId::Back);
+    let displaced = presses.press_at(
+        ButtonId::Back,
+        Some(&device),
+        PressPhase::Suppressed {
+            press: replacement.clone(),
+        },
+    );
+    assert!(
+        matches!(displaced, Some(PressPhase::Suppressed { press }) if press == first),
+        "a repeated down displaces the previous suppressed press"
+    );
+    presses.interrupt();
+    assert!(
+        matches!(
+            presses.take_source(ButtonId::Back, &device),
+            Some(PressPhase::Suppressed { press }) if press == replacement
+        ),
+        "an interrupt keeps a suppressed press, and invalidation still returns its token"
+    );
+    assert!(presses.take_source(ButtonId::Back, &device).is_none());
 }
 
 #[test]
@@ -316,7 +371,12 @@ fn fail_open_press_pairs_release() {
             .map_or(EventDisposition::PassThrough, |press| press.disposition())
     };
     let mut presses = ButtonPresses::default();
-    presses.press(ButtonId::Back, PressPhase::Suppressed);
+    presses.press(
+        ButtonId::Back,
+        PressPhase::Suppressed {
+            press: token(2, ButtonId::Back),
+        },
+    );
     assert_eq!(
         release(&mut presses, ButtonId::Back),
         EventDisposition::Suppress
@@ -478,6 +538,7 @@ fn mouse_press_uses_the_target_published_with_its_binding_not_frontmost_safari()
             ButtonId::Back,
             true,
             Some(&mouse),
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -511,6 +572,7 @@ fn mouse_press_uses_the_target_published_with_its_binding_not_frontmost_safari()
             ButtonId::Back,
             false,
             Some(&mouse),
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -531,6 +593,7 @@ fn mouse_press_uses_the_target_published_with_its_binding_not_frontmost_safari()
             ButtonId::Back,
             true,
             Some(&mouse),
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -548,6 +611,7 @@ fn mouse_press_uses_the_target_published_with_its_binding_not_frontmost_safari()
             ButtonId::Back,
             false,
             Some(&mouse),
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -620,6 +684,7 @@ fn queued_unidentified_pointer_action_retains_its_press_time_target() {
                 ButtonId::Back,
                 true,
                 Some(&mouse),
+                &[],
                 &hooks,
                 &NO_WAKE,
                 &dispatcher,
@@ -660,6 +725,7 @@ fn queued_unidentified_pointer_action_retains_its_press_time_target() {
                 ButtonId::Back,
                 false,
                 Some(&mouse),
+                &[],
                 &hooks,
                 &NO_WAKE,
                 &dispatcher,
@@ -714,6 +780,7 @@ fn safari_target_never_relaxes_device_isolation() {
                         id,
                         pressed,
                         source.as_ref(),
+                        &[],
                         &hooks,
                         &NO_WAKE,
                         &dispatcher,
@@ -933,6 +1000,7 @@ fn an_echo_of_a_hidpp_diverted_press_is_dropped_on_both_edges() {
                 ButtonId::Back,
                 pressed,
                 Some(&m650),
+                &[],
                 &hooks,
                 &NO_WAKE,
                 &dispatcher,
@@ -956,6 +1024,7 @@ fn an_echo_of_a_hidpp_diverted_press_is_dropped_on_both_edges() {
             ButtonId::Back,
             true,
             Some(&other_mouse),
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -974,6 +1043,7 @@ fn an_echo_of_a_hidpp_diverted_press_is_dropped_on_both_edges() {
             ButtonId::Back,
             false,
             Some(&other_mouse),
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -1007,6 +1077,7 @@ fn an_echoed_press_keeps_its_release_after_the_session_ends() {
             ButtonId::Back,
             true,
             Some(&m650),
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -1024,6 +1095,7 @@ fn an_echoed_press_keeps_its_release_after_the_session_ends() {
             ButtonId::Back,
             false,
             Some(&m650),
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -1077,6 +1149,7 @@ impl LeftButton {
             id,
             pressed,
             Some(&mouse),
+            &[],
             &self.hooks,
             &self.wake_epoch,
             &self.dispatcher,
@@ -1162,6 +1235,7 @@ fn a_chord_member_the_hook_sees_is_suppressed_though_its_action_is_native() {
             id,
             pressed,
             Some(&mouse),
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -1189,6 +1263,56 @@ fn a_chord_member_the_hook_sees_is_suppressed_though_its_action_is_native() {
         edge(ButtonId::MiddleClick, false),
         EventDisposition::PassThrough
     );
+    assert!(owner.shutdown());
+}
+
+/// A chord member whose release can no longer be recognized is canceled by its
+/// exact press. Its solo is nothing, so no window can run anything here.
+#[cfg(target_os = "linux")]
+#[test]
+fn losing_a_chord_members_source_cancels_its_press() {
+    use super::super::button::{ButtonRuntimeEvent, CancelReason, EndReason};
+
+    PRESSES.with_borrow_mut(|presses| *presses = ButtonPresses::default());
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let hooks = Arc::new(RwLock::new(HookMaps {
+        chords: chord_table(),
+        bindings: BTreeMap::from([(ButtonId::Back, Action::None.into())]),
+        ..HookMaps::default()
+    }));
+    let mouse = EventDevice {
+        vendor_id: Some(0x046d),
+        product_name: Some("Logitech MX Master 3".into()),
+        ..EventDevice::default()
+    };
+    let edge = |pressed, device: Option<&EventDevice>, invalidated: &[EventDevice]| {
+        handle_button(
+            ButtonId::Back,
+            pressed,
+            device,
+            invalidated,
+            &hooks,
+            &NO_WAKE,
+            &dispatcher,
+            || None,
+        )
+    };
+    let recv = || {
+        events
+            .recv_timeout(Duration::from_secs(1))
+            .expect("button worker should emit an event")
+    };
+
+    assert_eq!(edge(true, Some(&mouse), &[]), EventDisposition::Suppress);
+    let ButtonRuntimeEvent::Started(started) = recv() else {
+        panic!("the member's press reaches the runtime");
+    };
+    edge(false, None, std::slice::from_ref(&mouse));
+    let ButtonRuntimeEvent::Ended { press, reason } = recv() else {
+        panic!("the invalidated press ends");
+    };
+    assert_eq!(press.token(), started.token());
+    assert_eq!(reason, EndReason::Canceled(CancelReason::StaleHold));
     assert!(owner.shutdown());
 }
 
@@ -1225,6 +1349,7 @@ fn another_mouse_is_not_held_back_by_the_selected_devices_chords() {
                 ButtonId::Back,
                 pressed,
                 Some(&other_mouse),
+                &[],
                 &hooks,
                 &NO_WAKE,
                 &dispatcher,
@@ -1279,6 +1404,7 @@ fn an_unattributed_press_of_a_button_the_selected_device_diverted_stays_native()
             ButtonId::MiddleClick,
             true,
             None,
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -1295,6 +1421,7 @@ fn an_unattributed_press_of_a_button_the_selected_device_diverted_stays_native()
             ButtonId::MiddleClick,
             false,
             None,
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -1374,6 +1501,95 @@ fn right_is_unaffected_before_during_and_after_a_lock() {
     left.assert_nothing_queued();
 }
 
+/// A button remapped to a left click holds it for as long as it is pressed,
+/// beside a click lock on the real left button. Each ends on its own edges:
+/// unlocking does not end the remapped click, and the remapped click, or its
+/// cancellation, does not end the lock.
+#[test]
+fn a_held_remapped_left_click_and_a_click_lock_leave_each_other_alone() {
+    use openlogi_core::binding::MouseButton;
+    use openlogi_inject::MouseEdge::{Down, Up};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Order {
+        UnlockUnderTheHold,
+        ReleaseUnderTheLock,
+        CancelUnderTheLock,
+    }
+    for order in [
+        Order::UnlockUnderTheHold,
+        Order::ReleaseUnderTheLock,
+        Order::CancelUnderTheLock,
+    ] {
+        PRESSES.with_borrow_mut(|presses| *presses = ButtonPresses::default());
+        let recorder = openlogi_inject::record_mouse_edges();
+        let left = LeftButton::with_hold(Some(Duration::ZERO));
+        left.hooks
+            .write()
+            .expect("maps")
+            .bindings
+            .insert(ButtonId::Back, Action::LeftClick.into());
+        let mut handler = super::super::ButtonEventHandler::new(left.dispatcher.executor.clone());
+        let mut run = |events: usize| {
+            for _ in 0..events {
+                handler.handle(
+                    left.events
+                        .recv_timeout(Duration::from_secs(1))
+                        .expect("button worker should emit an event"),
+                );
+            }
+        };
+        let mouse = EventDevice {
+            vendor_id: Some(0x046d),
+            product_name: Some("Logitech MX Master 3".into()),
+            ..EventDevice::default()
+        };
+        let back = |pressed| {
+            handle_button(
+                ButtonId::Back,
+                pressed,
+                Some(&mouse),
+                &[],
+                &left.hooks,
+                &left.wake_epoch,
+                &left.dispatcher,
+                || None,
+            )
+        };
+        let unlock = || {
+            assert_eq!(left.press(), EventDisposition::Suppress, "{order:?}");
+            assert_eq!(left.release(), EventDisposition::PassThrough, "{order:?}");
+        };
+
+        left.lock();
+        assert_eq!(back(true), EventDisposition::Suppress);
+        run(1);
+        let held = vec![Down(MouseButton::Left)];
+        let released = vec![Down(MouseButton::Left), Up(MouseButton::Left)];
+        assert_eq!(recorder.edges(), held, "{order:?}");
+        match order {
+            Order::UnlockUnderTheHold => {
+                unlock();
+                assert_eq!(recorder.edges(), held, "unlocking posts nothing");
+                assert_eq!(back(false), EventDisposition::Suppress);
+                run(1);
+            }
+            Order::ReleaseUnderTheLock => {
+                assert_eq!(back(false), EventDisposition::Suppress);
+                run(1);
+                unlock();
+            }
+            Order::CancelUnderTheLock => {
+                left.dispatcher.cancel_all_buttons();
+                run(1);
+                unlock();
+                assert_eq!(back(false), EventDisposition::Suppress);
+            }
+        }
+        assert_eq!(recorder.edges(), released, "{order:?}");
+    }
+}
+
 /// A source the hook may not touch keeps its native left button, whatever the
 /// setting says: the trackpad on macOS's global tap, in practice.
 #[test]
@@ -1389,6 +1605,7 @@ fn a_source_that_may_not_be_remapped_never_locks() {
                 ButtonId::LeftClick,
                 pressed,
                 Some(&trackpad),
+                &[],
                 &left.hooks,
                 &left.wake_epoch,
                 &left.dispatcher,
@@ -1523,6 +1740,7 @@ fn an_unattributed_press_keeps_the_selected_binding_while_that_device_has_not_di
             ButtonId::MiddleClick,
             true,
             None,
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -1543,6 +1761,7 @@ fn an_unattributed_press_keeps_the_selected_binding_while_that_device_has_not_di
             ButtonId::MiddleClick,
             false,
             None,
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -1589,6 +1808,7 @@ fn a_refused_gesture_press_after_a_lost_release_passes_both_edges() {
             ButtonId::Back,
             pressed,
             Some(&mouse),
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -1626,6 +1846,7 @@ fn a_native_press_after_a_lost_hold_passes_both_edges() {
             ButtonId::Back,
             pressed,
             Some(&mouse),
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,
@@ -1666,6 +1887,7 @@ fn a_re_press_ends_a_lost_hold_before_its_motion_commits_a_phantom_swipe() {
             ButtonId::Back,
             pressed,
             Some(&m650),
+            &[],
             &hooks,
             &NO_WAKE,
             &dispatcher,

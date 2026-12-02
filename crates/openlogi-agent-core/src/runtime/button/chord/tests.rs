@@ -16,6 +16,8 @@ use super::super::{
 };
 use super::*;
 
+mod mouse_hold;
+
 const WINDOW: Duration = Duration::from_millis(50);
 const CHORD_ACTION: Action = Action::Copy;
 const SOLO: Action = Action::Paste;
@@ -982,6 +984,7 @@ fn the_worker_times_a_window_out_on_its_own() {
     let binding = Binding::Single(SOLO);
     input
         .try_hook_down_with_target(
+            None,
             ButtonId::Back,
             Some(&binding),
             chords.member(ButtonId::Back),
@@ -1019,6 +1022,7 @@ fn shutdown_balances_a_chord_the_worker_started() {
     for button in [ButtonId::Back, ButtonId::Forward] {
         input
             .try_hook_down_with_target(
+                None,
                 button,
                 None,
                 chords.member(button),
