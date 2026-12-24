@@ -262,12 +262,13 @@ pub(crate) fn editor_scroll_list(
     id: &'static str,
     rows: impl IntoIterator<Item = impl IntoElement>,
 ) -> impl IntoElement {
-    v_flex().max_h(px(EDITOR_LIST_MAX_H)).child(div()
-            .overflow_y_scrollbar()
-            // Every list shares this call site, which is the default
-            // scroll-state key; the caller's id keeps each list's position.
-            .id(id)
-            .children(rows))
+    let list = div()
+        .overflow_y_scrollbar()
+        // Every list shares this call site, which is the default
+        // scroll-state key; the caller's id keeps each list's position.
+        .id(id)
+        .children(rows);
+    v_flex().max_h(px(EDITOR_LIST_MAX_H)).child(list)
 }
 
 /// A single-field "Open Application or Folder" editor, matching the Action

@@ -277,10 +277,7 @@ fn binding_needs_divert(button: ButtonId, binding: &Binding) -> bool {
     let action = binding.click_action();
     // Gesture sources have no host-visible firmware action, so any single
     // binding needs the divert. `None` leaves them native.
-    if GESTURE_SOURCE_BUTTONS
-        .iter()
-        .any(|(_, source)| *source == button)
-    {
+    if GESTURE_SOURCE_BUTTONS.map(|(_, b)| b).contains(&button) {
         action != Action::None
     } else {
         action != default_binding(button)

@@ -305,6 +305,15 @@ Common device fields are:
   that turns an auto mode on keeps that auto mode on each value write, so a
   profile or reset does not silently drop Auto on focus, exposure, or white
   balance
+- on a digital pan/tilt camera such as the StreamCam, the Camera tab locks
+  **Pan** and **Tilt** while **Zoom** is at its minimum, and says so under the
+  Lens group. They move a crop window that fills the whole sensor at minimum
+  zoom, so a change there would be stored without moving the picture, which
+  would jump once zoom went up. Zooming in unlocks them. Only models confirmed
+  on real hardware to pan digitally are locked; any other camera, a motorised
+  PTZ camera (PTZ Pro, Rally) among them, keeps Pan and Tilt at every zoom.
+  An unlisted digital camera therefore still takes a pan at minimum zoom that
+  only shows once zoom goes up
 - standalone `light`: the agent writes it when the light connects, when a save
   changes it, and, with `auto_camera` on, when camera use starts or stops.
   Saving another setting leaves a change made with the light's own buttons in
@@ -430,15 +439,15 @@ with a chord, and only to its chord buttons:
   nothing to wait for. Long press, wheel hold and gesture bindings decide on
   release anyway, so a chord adds no delay to them.
 - Every chord button is diverted over HID++, in every application, so that a
-  chord that differs per application does not restart capture. `Back` and
-  `Forward` therefore stop being native button 4 and 5 presses: their actions are
-  synthesized as a tap, even in an application whose chord is off (which has no
-  window delay). That also means holding one no longer holds the native button.
-  A `MiddleClick`, `Back` or `Forward` in gesture mode stays on the OS hook, which
-  acts for the selected device only.
-- `MiddleClick` in a chord loses middle-drag and autoscroll the same way, because
-  its solo action becomes a one-shot click. A wheel tilt stops repeating while
-  held, for the same reason.
+  chord that differs per application does not restart capture. `MiddleClick`,
+  `Back` and `Forward` therefore stop being native presses: OpenLogi synthesizes
+  their clicks, even in an application whose chord is off (which has no window
+  delay). A synthesized click goes down when the action runs and stays down until
+  the button is released, so middle-drag and holding `Back` or `Forward` still
+  work, starting up to `window_ms` late. A `MiddleClick`, `Back` or `Forward` in
+  gesture mode stays on the OS hook, which acts for the selected device only.
+- A wheel tilt in a chord stops repeating while held, because its scroll is
+  synthesized once per press.
 - A press of any other button OpenLogi handles during the window runs the waiting
   action first. Left and right clicks, and any button left native, go straight to
   the desktop, so they can land before it. Once the window ends, a late second

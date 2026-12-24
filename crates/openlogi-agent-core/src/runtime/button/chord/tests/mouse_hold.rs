@@ -3,7 +3,7 @@
 //!
 //! The rig runs the real worker transitions into the real event handler and
 //! records the mouse edges instead of posting them. Recording also arms held
-//! output, which Linux itself does not have yet.
+//! output on hosts that have none of their own.
 
 use std::sync::atomic::Ordering;
 
