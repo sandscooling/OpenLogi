@@ -378,39 +378,49 @@ fn a_device_with_no_saved_identity_offers_no_chords(cx: &mut TestAppContext) {
     close(view, cx);
 }
 
-/// What the user accepts is on screen before they accept it, and names only the
-/// buttons it applies to.
+/// What the user accepts is on screen before they accept it.
 #[gpui::test]
-fn the_notes_name_what_the_members_give_up(cx: &mut TestAppContext) {
+fn the_delay_note_shows_before_a_chord_is_saved(cx: &mut TestAppContext) {
     let _locale = LOCALE_LOCK.lock().unwrap();
     rust_i18n::set_locale("en");
-    let shown = |cx: &mut VisualTestContext| {
-        (
-            cx.debug_bounds("inspector-chord-note-delay").is_some(),
-            cx.debug_bounds("inspector-chord-note-tap").is_some(),
-            cx.debug_bounds("inspector-chord-note-middle").is_some(),
-        )
-    };
+    let shown =
+        |cx: &mut VisualTestContext| cx.debug_bounds("inspector-chord-note-delay").is_some();
     let (view, cx) = memory_view(cx, Config::ephemeral(), ButtonId::GestureButton);
-    assert_eq!(
-        shown(cx),
-        (false, false, false),
-        "no chord, nothing to accept"
-    );
+    assert!(!shown(cx), "no chord, nothing to accept");
 
     click_picker_control(cx, "inspector-add-chord");
-    assert_eq!(shown(cx), (true, false, false));
-    click_picker_control(cx, "inspector-chord-partner-Back");
-    assert_eq!(shown(cx), (true, true, false), "the partner counts too");
-    click_picker_control(cx, "inspector-add-chord");
+    assert!(shown(cx), "choosing a partner");
     click_picker_control(cx, "inspector-chord-partner-MiddleClick");
-    assert_eq!(shown(cx), (true, false, true));
+    assert!(shown(cx), "choosing an action");
     click_picker_control(cx, "inspector-chord-action-Copy");
-    assert_eq!(
-        shown(cx),
-        (true, false, true),
-        "a saved chord keeps its note"
+    assert!(shown(cx), "a saved chord keeps its note");
+    close(view, cx);
+}
+
+/// `Back`, `Forward` and `MiddleClick` still stay down while held once in a
+/// chord, so the section must not say they lose that. The delay note ends the
+/// section, which leaves no room for a claim under it.
+#[gpui::test]
+fn a_native_buttons_chord_claims_nothing_but_the_delay(cx: &mut TestAppContext) {
+    let _locale = LOCALE_LOCK.lock().unwrap();
+    rust_i18n::set_locale("en");
+    let mut config = with_chord(chord("Back+Forward"), Action::Copy);
+    config.set_chord(
+        KNOWN_MOUSE_KEY,
+        chord("MiddleClick+GestureButton"),
+        Some(Action::Paste),
     );
+    let (view, cx) = memory_view(cx, config, ButtonId::Back);
+    for button in [ButtonId::Back, ButtonId::Forward, ButtonId::MiddleClick] {
+        select(&view, cx, button);
+        let section = cx.debug_bounds("inspector-chords").expect("section");
+        let add = cx.debug_bounds("inspector-add-chord").expect("add button");
+        let note = cx
+            .debug_bounds("inspector-chord-note-delay")
+            .expect("delay note");
+        assert!(add.bottom() <= note.top(), "{button:?}: {add:?} {note:?}");
+        assert_eq!(note.bottom(), section.bottom(), "{button:?}");
+    }
     close(view, cx);
 }
 
@@ -435,7 +445,6 @@ fn a_chord_that_cannot_run_says_so(cx: &mut TestAppContext) {
         cx.debug_bounds("inspector-chord-note-delay").is_none(),
         "a chord that cannot run costs its buttons nothing"
     );
-    assert!(cx.debug_bounds("inspector-chord-note-tap").is_none());
     select(&view, cx, ButtonId::DpiToggle);
     assert!(
         cx.debug_bounds("inspector-chord-unavailable-GestureButton")

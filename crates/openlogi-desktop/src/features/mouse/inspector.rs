@@ -661,15 +661,8 @@ fn chords_section(
         _ => None,
     };
     // A chord that cannot run is not diverted, so it costs its buttons nothing.
-    let mut members: BTreeSet<ButtonId> = rows
-        .iter()
-        .filter(|(_, entry)| entry.deliverable)
-        .flat_map(|(_, entry)| entry.id.members())
-        .chain(editing.into_iter().flat_map(ChordId::members))
-        .collect();
-    if choosing_partner {
-        members.insert(button);
-    }
+    let delays =
+        choosing_partner || editing.is_some() || rows.iter().any(|(_, entry)| entry.deliverable);
     let app = data.editing_app.unwrap_or_default();
 
     Some(
@@ -701,7 +694,9 @@ fn chords_section(
             .when(choosing_partner, |section| {
                 section.child(chord_partner_list(button, &partners, picker.view, pal))
             })
-            .children(chord_notes(&members, chords.window, pal))
+            .when(delays, |section| {
+                section.child(chord_delay_note(chords.window, pal))
+            })
             .children(editing.and_then(|chord| {
                 let partner = chord.partner_of(button)?;
                 let current = rows
@@ -876,42 +871,16 @@ fn chord_partner_list(
         }))
 }
 
-/// What being in a chord costs the buttons in `members`, in the words of what
-/// the user will notice. Nothing while the button is in no chord.
-fn chord_notes(
-    members: &BTreeSet<ButtonId>,
-    window: ChordWindow,
-    pal: Palette,
-) -> Option<gpui::Div> {
-    if members.is_empty() {
-        return None;
-    }
-    let mut notes = vec![(
-        "inspector-chord-note-delay",
-        tr!("actions.chord_delay_note", ms => u16::from(window).to_string()),
-    )];
-    if members.contains(&ButtonId::Back) || members.contains(&ButtonId::Forward) {
-        notes.push(("inspector-chord-note-tap", tr!("actions.chord_tap_note")));
-    }
-    if members.contains(&ButtonId::MiddleClick) {
-        notes.push((
-            "inspector-chord-note-middle",
-            tr!("actions.chord_middle_note"),
-        ));
-    }
-    Some(
-        v_flex()
-            .gap_1()
-            .pt_1()
-            .px_2()
-            .text_caption()
-            .text_color(pal.text_muted)
-            .children(
-                notes.into_iter().map(|(selector, note)| {
-                    div().debug_selector(move || selector.into()).child(note)
-                }),
-            ),
-    )
+/// What being in a chord costs its buttons, in the words of what the user will
+/// notice.
+fn chord_delay_note(window: ChordWindow, pal: Palette) -> impl IntoElement {
+    div()
+        .debug_selector(|| "inspector-chord-note-delay".into())
+        .pt_1()
+        .px_2()
+        .text_caption()
+        .text_color(pal.text_muted)
+        .child(tr!("actions.chord_delay_note", ms => u16::from(window).to_string()))
 }
 
 fn chord_action_library(

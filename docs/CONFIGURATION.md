@@ -444,8 +444,11 @@ with a chord, and only to its chord buttons:
   their clicks, even in an application whose chord is off (which has no window
   delay). A synthesized click goes down when the action runs and stays down until
   the button is released, so middle-drag and holding `Back` or `Forward` still
-  work, starting up to `window_ms` late. A `MiddleClick`, `Back` or `Forward` in
-  gesture mode stays on the OS hook, which acts for the selected device only.
+  work, starting up to `window_ms` late. It ends early when the config reloads,
+  when focus moves to or from an application with its own bindings or chords, and
+  on X11 when the pointer leaves the window (unless `mouse_profile_target` is
+  `focused`). A `MiddleClick`, `Back` or `Forward` in gesture mode stays on the OS
+  hook, which acts for the selected device only.
 - A wheel tilt in a chord stops repeating while held, because its scroll is
   synthesized once per press.
 - A press of any other button OpenLogi handles during the window runs the waiting
