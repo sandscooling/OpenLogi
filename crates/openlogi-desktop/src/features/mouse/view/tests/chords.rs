@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui::{Render, TestAppContext, Window, WindowOptions, div};
+use gpui::{Render, TestAppContext, Window, div};
 use openlogi_core::config::UiScale;
 
 use super::*;
@@ -657,16 +657,13 @@ fn a_chord_only_app_profile_is_listed_badged_and_removed(cx: &mut TestAppContext
         )
     };
 
-    let bar_window = cx.update(|_, cx| {
-        cx.open_window(WindowOptions::default(), |window, cx| {
-            let icons = ProfileIconCache::default();
-            let catalog = {
-                let icons = icons.clone();
-                cx.new(|cx| AppCatalogPicker::new(icons, window, cx))
-            };
-            cx.new(|_| ProfileBar { icons, catalog })
-        })
-        .expect("the bar opens")
+    let bar_window = cx.open_window(size(px(1200.), px(800.)), |window, cx| {
+        let icons = ProfileIconCache::default();
+        let catalog = {
+            let icons = icons.clone();
+            cx.new(|cx| AppCatalogPicker::new(icons, window, cx))
+        };
+        ProfileBar { icons, catalog }
     });
     let mut bar = VisualTestContext::from_window(bar_window.into(), cx);
     bar.update(|window, cx| window.draw(cx).clear(cx));

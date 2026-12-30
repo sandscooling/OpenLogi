@@ -19,8 +19,8 @@ use crate::host_lock::ReceiverRegisterPhase;
 /// a self-healing pass (e.g. a firmware update reshuffling the feature table).
 /// The volatile battery does NOT ride this window: cache hits re-read it every
 /// reconciliation through the memoized feature index (see [`read_battery`]).
-/// Elapsed time rather than scan count preserves cache freshness now that
-/// event-driven scans are intentionally irregular.
+/// It counts elapsed time rather than scans, because event-driven scans are
+/// intentionally irregular.
 ///
 /// An hour, not seconds: a cache hit keeps the original `probed_at`, so a
 /// short window re-walks the table (~60 requests) once per window for every
