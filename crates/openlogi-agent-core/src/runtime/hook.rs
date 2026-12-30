@@ -44,8 +44,9 @@ pub struct HookMaps {
     /// Per-button immediate or threshold binding — the non-gesture dispatch path.
     pub bindings: BTreeMap<ButtonId, Binding>,
     /// The selected device's chords, for a member the hook sees: one whose
-    /// divert was refused, or that is in OS-hook gesture mode. Capture diverts
-    /// the others, so their presses arrive over HID++ instead.
+    /// divert was refused, or a gesture button whose control reports no raw
+    /// movement. Capture diverts the others, so their presses arrive over HID++
+    /// instead.
     pub chords: ChordTable,
     /// Per-direction maps for the OS-hook gesture buttons (Middle/Back/Forward in
     /// gesture mode), so a hold+swipe resolves to a bound action. HID++

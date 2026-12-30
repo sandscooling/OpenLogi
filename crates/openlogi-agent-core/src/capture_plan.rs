@@ -710,11 +710,22 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_gesture_mode_os_hook_member_stays_on_the_hook() {
+    fn a_gesture_mode_side_button_member_takes_only_the_raw_xy_divert() {
         let mut cfg = with_chord("2b042", "Back+Forward", Action::Copy);
         cfg.set_gesture_mode("2b042", ButtonId::Back, true);
         let plan = plan_for_device(&cfg, "2b042", route(), None, 0, true);
-        assert!(!diverts(&plan, ButtonId::Back), "the hook owns its swipes");
+        assert!(
+            plan.target
+                .spec
+                .divert_gesture_buttons
+                .iter()
+                .any(|&(_, button)| button == ButtonId::Back),
+            "its swipes need the raw movement"
+        );
+        assert!(
+            !diverts(&plan, ButtonId::Back),
+            "without raw XY the hook owns its swipes, so it takes no plain divert"
+        );
         assert!(diverts(&plan, ButtonId::Forward));
         assert!(plan.dispatch.chords.member(ButtonId::Back).is_some());
     }

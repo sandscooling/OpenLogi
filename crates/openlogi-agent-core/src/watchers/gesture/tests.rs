@@ -1295,6 +1295,49 @@ async fn a_click_only_gesture_source_clicks_alone_and_chords_with_a_partner() {
     scroll.shutdown();
 }
 
+/// Two side buttons in gesture mode, both diverted with raw XY, still make
+/// their chord, and the click that the first one reports is dropped.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn two_raw_xy_side_buttons_chord_and_drop_the_click() {
+    let (mut actions, mut scroll, mut dispatcher, mut ring_rx) = chord_rig();
+    let mut planned = plan();
+    planned.dispatch.bindings.clear();
+    for button in [ButtonId::Back, ButtonId::Forward] {
+        planned.dispatch.side_gesture_bindings.insert(
+            button,
+            [(GestureDirection::Click, Action::ShowActionsRing)].into(),
+        );
+    }
+    planned.dispatch.chords = ring_chord("Back+Forward");
+    let session = live_session_from_plan(7, planned);
+    let id = session.id().clone();
+    let mut dispatch = |input| dispatcher.dispatch(&id, session.dispatch(), input);
+
+    dispatch(CapturedInput::ButtonDown(ButtonId::Back));
+    dispatch(CapturedInput::ButtonDown(ButtonId::Forward));
+    ring_shown(&mut ring_rx).await;
+    dispatch(CapturedInput::Gesture(
+        ButtonId::Back,
+        GestureDirection::Click,
+    ));
+    dispatch(CapturedInput::ButtonUp(ButtonId::Back));
+    dispatch(CapturedInput::ButtonUp(ButtonId::Forward));
+
+    let next = tokio::time::timeout(Duration::from_secs(1), ring_rx.recv())
+        .await
+        .expect("the chord's release is reported")
+        .expect("the ring channel stays open");
+    assert_eq!(
+        next,
+        crate::runtime::ActionRequest::ActionsRingTriggerReleased,
+        "the click is dropped"
+    );
+    actions.shutdown();
+    assert!(ring_rx.try_recv().is_err(), "nothing follows the release");
+    scroll.shutdown();
+}
+
 /// While G-Shift is held, a button in the layer runs its layer action: its
 /// press opens no window, so a chord cannot take it. `Forward` is outside the
 /// layer and still opens one, which `Back` must not complete.
