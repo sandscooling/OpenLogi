@@ -4,7 +4,7 @@
 //! only after the mouse took it. Only a device with adjustable DPI is read.
 
 use super::fn_lock::{drain, keyboard_inventory};
-use super::pointer_speed::install as install_reads;
+use super::install as install_reads;
 use super::*;
 use crate::services::ipc::{Command, ReadDpi, SetDpi};
 use crate::state::{DEFAULT_DPI, DpiLoad};
@@ -40,7 +40,7 @@ fn the_configured_value_is_used_while_the_live_read_is_pending() {
 
 #[test]
 fn the_configured_value_is_used_when_the_live_read_failed() {
-    let failed = Load::Failed("device unreachable".to_string());
+    let failed = Load::Failed(WriteError::AgentUnavailable);
     assert_eq!(
         resolve_dpi(Some(&failed), Some(Dpi::new(400))),
         Dpi::new(400)
@@ -75,31 +75,24 @@ fn the_hardcoded_default_is_shown_with_neither_a_live_read_nor_a_configured_valu
     assert_eq!(state.dpi_for_current(), DEFAULT_DPI);
 }
 
-/// The DPI saved for the known mouse before each write test.
 const SAVED: Dpi = Dpi::new(800);
 
-/// The known mouse with [`SAVED`] in its config, and the commands it sends.
 fn mouse_with_a_saved_dpi() -> (AppState, tokio::sync::mpsc::UnboundedReceiver<Command>) {
-    let resolver = AssetResolver::new();
-    let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut config = Config::ephemeral();
     config.set_dpi(KNOWN_MOUSE_KEY, SAVED);
-    let state = AppState::new(Sources {
-        inventories: &[direct_inventory([0xa3, 0x93, 0xca, 0xe0])],
-        ..Sources::in_memory(config, &resolver, commands)
-    });
+    let (state, mut receiver) =
+        state_with_inventory(config, &[direct_inventory([0xa3, 0x93, 0xca, 0xe0])]);
     drain(&mut receiver);
     (state, receiver)
 }
 
-/// Commit `dpi` on the selected mouse and return the number of the one DPI
-/// write it sends. No config reload is sent: the config is not touched yet.
-/// Reads of other settings may still be in flight and are dropped.
+/// No config reload is sent: the config is not touched yet. Reads of other
+/// settings may still be in flight and are dropped.
 fn commit(
     state: &mut AppState,
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
     dpi: Dpi,
-) -> u64 {
+) -> crate::state::WriteId {
     let record = state.current_record().expect("the mouse is selected");
     let key = record.device_key();
     let route = record.route.clone().expect("a direct route");
@@ -162,8 +155,7 @@ fn a_dpi_the_mouse_took_is_saved_and_the_agent_reloads() {
     ));
 }
 
-/// The audit case: the mouse acknowledged the write but reads back another
-/// DPI. Saving the request would re-send it at every reconnect.
+/// The audit case: the mouse acknowledged the write but reads back another DPI.
 #[test]
 fn a_dpi_the_mouse_did_not_apply_is_not_saved() {
     let (mut state, mut receiver) = mouse_with_a_saved_dpi();
@@ -229,8 +221,6 @@ fn a_write_that_did_not_reach_the_mouse_is_not_saved() {
     assert_eq!(state.dpi(), SAVED);
 }
 
-/// Writes are answered in order. An older answer records what the mouse did
-/// but leaves the newer request on screen.
 #[test]
 fn an_older_answer_leaves_the_newer_request_on_screen() {
     let (mut state, mut receiver) = mouse_with_a_saved_dpi();
@@ -261,9 +251,18 @@ fn an_older_answer_leaves_the_newer_request_on_screen() {
     assert_eq!(state.dpi(), Dpi::new(1600));
 }
 
-/// Answer the DPI read the state has queued with `current` out of
-/// `supported`, returning the route it was asked on. Every other read is
-/// left unanswered.
+#[test]
+fn a_late_older_answer_cannot_replace_a_newer_saved_dpi() {
+    let (mut state, mut receiver) = mouse_with_a_saved_dpi();
+    let key = mouse_key(&state);
+    let first = commit(&mut state, &mut receiver, Dpi::new(1600));
+    let second = commit(&mut state, &mut receiver, Dpi::new(2400));
+    let _ = state.apply_dpi_written(&key, second, Dpi::new(2400), Ok(()));
+    let _ = state.apply_dpi_written(&key, first, Dpi::new(1600), Ok(()));
+    assert_eq!(state.config.dpi(KNOWN_MOUSE_KEY), Some(Dpi::new(2400)));
+    assert_eq!(state.dpi(), Dpi::new(2400));
+}
+
 fn answer_dpi_read(
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
     current: Dpi,
@@ -283,8 +282,6 @@ fn answer_dpi_read(
     answered.expect("the state asked the mouse for its DPI")
 }
 
-/// Install `state` with live swr-backed reads, as the app does, and have the
-/// selected mouse answer its DPI read with [`SAVED`].
 fn install(
     state: AppState,
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
@@ -296,8 +293,6 @@ fn install(
     route
 }
 
-/// Commit `dpi` on the installed state, answer the write with `result`, and
-/// return the reading the state then holds.
 fn commit_and_answer(
     cx: &mut gpui::TestAppContext,
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
@@ -383,8 +378,7 @@ fn a_write_that_did_not_reach_the_mouse_reads_it_again(cx: &mut gpui::TestAppCon
 
     assert_eq!(reading, Some(SAVED), "the last reading stands meanwhile");
     assert_eq!(shown_and_saved(cx), (SAVED, SAVED, Some(SAVED)));
-    // The write may have landed after all: the editor follows the mouse,
-    // and still saves nothing it did not confirm.
+    // The write may have landed after all.
     assert_eq!(
         answer_dpi_read(&mut receiver, Dpi::new(1600), &[800, 1200, 1600]),
         route
@@ -396,8 +390,6 @@ fn a_write_that_did_not_reach_the_mouse_reads_it_again(cx: &mut gpui::TestAppCon
     );
 }
 
-/// The state built from `inventory`, with its one device selected, and the
-/// commands it sends.
 fn selected(
     inventory: DeviceInventory,
 ) -> (AppState, tokio::sync::mpsc::UnboundedReceiver<Command>) {
@@ -417,8 +409,6 @@ fn selected(
     (state, receiver)
 }
 
-/// Install `state` with live reads and return whether it asked the selected
-/// device for its DPI, and what it then knows of that DPI.
 fn dpi_read_on_install(
     state: AppState,
     mut receiver: tokio::sync::mpsc::UnboundedReceiver<Command>,
@@ -455,8 +445,6 @@ fn a_keyboard_is_not_asked_for_its_dpi(cx: &mut gpui::TestAppContext) {
     }
 }
 
-/// The kind presumes adjustable DPI for a mouse that has not been probed
-/// yet, so its DPI is still read.
 #[gpui::test]
 fn an_unprobed_mouse_is_asked_for_its_dpi(cx: &mut gpui::TestAppContext) {
     let mut inventory = direct_inventory([0xa3, 0x93, 0xca, 0xe0]);
@@ -470,9 +458,9 @@ fn an_unprobed_mouse_is_asked_for_its_dpi(cx: &mut gpui::TestAppContext) {
     );
 }
 
-/// A probed mouse without `0x2201` / `0x2202` can still have a Pointer tab
-/// for its wheel. It is not read, and its card says it has no adjustable DPI
-/// instead of reading forever.
+/// A probed mouse without `0x2201` / `0x2202` can still have a Pointer tab for
+/// its wheel. Its card says it has no adjustable DPI instead of reading
+/// forever.
 #[gpui::test]
 fn a_probed_mouse_without_adjustable_dpi_is_not_read(cx: &mut gpui::TestAppContext) {
     assert!(state_with_a_known_mouse().current_dpi_supported());

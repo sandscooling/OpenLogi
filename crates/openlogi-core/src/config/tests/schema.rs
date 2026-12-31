@@ -1,13 +1,9 @@
-//! Schema versions and the strictness of the current one.
-
 use std::collections::BTreeSet;
 
 use super::*;
 
 #[test]
 fn rejects_next_schema_version_but_accepts_v1() {
-    // A future version is rejected loudly; the current and older versions
-    // load (older ones migrate through the shim).
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("config.toml");
     let future = SCHEMA_VERSION + 1;
@@ -100,7 +96,7 @@ fn v10_without_click_lock_loads_and_a_save_stamps_the_current_schema() {
 }
 
 /// The live config this fork's v12 builds wrote: click lock and chords stay as
-/// they were, and the Flow step, numbered v13 here, adds only its defaults.
+/// they were, and the later steps add only their defaults.
 #[test]
 fn v12_with_click_lock_and_chords_keeps_them_and_gets_the_flow_defaults() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -137,13 +133,13 @@ fn v12_with_click_lock_and_chords_keeps_them_and_gets_the_flow_defaults() {
     };
     check(&config);
 
-    file.save(&config).expect("save v13 config");
+    file.save(&config).expect("save migrated config");
     let saved = fs::read_to_string(&path).expect("read saved config");
     assert!(
         saved.starts_with(&format!("schema_version = {SCHEMA_VERSION}\n")),
         "saved: {saved}"
     );
-    check(&Config::load_from_path(&path).expect("reload v13 config"));
+    check(&Config::load_from_path(&path).expect("reload migrated config"));
 }
 
 /// Upstream numbers its Flow step v11, this fork's click lock. Its file carries
@@ -167,6 +163,163 @@ fn a_v11_file_from_an_upstream_build_keeps_its_flow() {
     assert!(config.flow.enabled);
     assert!(config.flow.require_modifier);
     assert_eq!(config.app_settings.click_lock, ClickLock::default());
+}
+
+/// The live config this fork's v13 builds wrote: click lock, chords, per-app
+/// chords and Flow stay as they were. Upstream's v13 means drag holds, which
+/// are v15 here, so the version stamped on the file must not decide anything.
+#[test]
+fn v13_with_click_lock_chords_and_flow_loads_with_nothing_lost() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        "schema_version = 13\n\
+         [app_settings]\n\
+         smooth_scroll = true\n\n\
+         [app_settings.click_lock]\n\
+         enabled = true\n\
+         hold_ms = 1500\n\n\
+         [app_settings.chords]\n\
+         window_ms = 80\n\n\
+         [flow]\n\
+         enabled = true\n\
+         require_modifier = true\n\n\
+         [devices.mouse.bindings]\n\
+         Back = \"Copy\"\n\
+         Forward = { click = \"Paste\", wheel = \"HorizontalScroll\" }\n\n\
+         [devices.mouse.chords]\n\
+         \"Back+Forward\" = \"Cut\"\n\n\
+         [devices.mouse.per_app_chords.app]\n\
+         \"Back+Forward\" = \"None\"\n\
+         \"MiddleClick+Back\" = \"Undo\"\n",
+    )
+    .expect("write v13 config");
+    let side: crate::binding::ChordId = "Back+Forward".parse().expect("chord");
+    let middle: crate::binding::ChordId = "MiddleClick+Back".parse().expect("chord");
+
+    let check = |config: &Config| {
+        assert_eq!(config.schema_version, SCHEMA_VERSION);
+        assert!(config.app_settings.smooth_scroll);
+        assert!(config.app_settings.click_lock.enabled);
+        assert_eq!(u16::from(config.app_settings.click_lock.hold_ms), 1500);
+        assert_eq!(u16::from(config.app_settings.chords.window_ms), 80);
+        assert!(config.flow.enabled);
+        assert!(config.flow.require_modifier);
+        assert_eq!(config.flow.clipboard, FlowConfig::default().clipboard);
+        let device = &config.devices["mouse"];
+        assert_eq!(
+            device.bindings,
+            BTreeMap::from([
+                (ButtonId::Back, Action::Copy.into()),
+                (
+                    ButtonId::Forward,
+                    Binding::WheelHold(crate::binding::WheelHoldBinding::horizontal_scroll(
+                        Action::Paste
+                    ))
+                ),
+            ])
+        );
+        assert_eq!(device.chords, BTreeMap::from([(side, Action::Cut)]));
+        assert_eq!(
+            device.per_app_chords,
+            BTreeMap::from([(
+                "app".to_owned(),
+                BTreeMap::from([(side, Action::None), (middle, Action::Undo)])
+            )])
+        );
+    };
+    let (config, mut file) = ConfigFile::load_from_path(&path).expect("load v13 config");
+    check(&config);
+    file.save(&config).expect("save migrated config");
+    let saved = fs::read_to_string(&path).expect("read saved config");
+    assert!(
+        saved.starts_with(&format!("schema_version = {SCHEMA_VERSION}\n")),
+        "saved: {saved}"
+    );
+    check(&Config::load_from_path(&path).expect("reload migrated config"));
+}
+
+/// Upstream numbers its drag-hold step v13, this fork's Flow step. Its file
+/// loads all the same, with the drag hold intact.
+#[test]
+fn a_v13_file_from_an_upstream_build_keeps_its_drag_hold() {
+    use crate::binding::HeldDrag;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        "schema_version = 13\n\
+         [devices.mouse.bindings]\n\
+         Back = { click = \"Copy\", drag = \"TwoFingerSwipe\" }\n",
+    )
+    .expect("write upstream v13 config");
+
+    let config = Config::load_from_path(&path).expect("load upstream v13 config");
+    assert_eq!(config.schema_version, SCHEMA_VERSION);
+    assert_eq!(
+        config.drag_hold("mouse", ButtonId::Back),
+        Some(HeldDrag::TwoFingerSwipe)
+    );
+}
+
+#[test]
+fn a_v14_file_keeps_its_settings_when_a_drag_hold_moves_it_to_the_current_schema() {
+    use crate::binding::{DragHoldBinding, HeldDrag, WheelHoldBinding};
+    use crate::config::MicrophoneIndicatorPosition;
+
+    const KEY: &str = "unit:4f4c4401";
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        r#"schema_version = 14
+[app_settings]
+microphone_mute_indicator = true
+microphone_indicator_position = "bottom_left"
+[flow]
+clipboard = false
+[devices."unit:4f4c4401".bindings]
+Back = "MouseButton6"
+Forward = { click = "Copy", wheel = "HorizontalScroll" }
+"#,
+    )
+    .expect("write v14 config");
+
+    let (mut config, mut file) = ConfigFile::load_from_path(&path).expect("load v14 config");
+    config.set_drag_hold(KEY, ButtonId::Back, Some(HeldDrag::TwoFingerSwipe));
+    file.save(&config).expect("save the current schema");
+
+    let saved = fs::read_to_string(&path).expect("read saved config");
+    assert!(
+        saved.starts_with(&format!("schema_version = {SCHEMA_VERSION}\n")),
+        "saved header: {saved}"
+    );
+    let reloaded = Config::load_from_path(&path).expect("reload the current schema");
+    assert!(reloaded.app_settings.microphone_mute_indicator);
+    assert_eq!(
+        reloaded.app_settings.microphone_indicator_position,
+        MicrophoneIndicatorPosition::BottomLeft
+    );
+    assert!(!reloaded.flow.clipboard);
+    assert_eq!(
+        reloaded.stored_bindings(KEY),
+        BTreeMap::from([
+            (
+                ButtonId::Back,
+                Binding::DragHold(DragHoldBinding::new(
+                    Action::MouseButton6,
+                    HeldDrag::TwoFingerSwipe
+                ))
+            ),
+            (
+                ButtonId::Forward,
+                Binding::WheelHold(WheelHoldBinding::horizontal_scroll(Action::Copy))
+            ),
+        ])
+    );
 }
 
 #[test]

@@ -137,7 +137,7 @@ pub(super) fn settle_due_presses(
     shared_generation: &AtomicU64,
     generation: &mut u64,
     state: &mut ButtonState,
-    first_command: Option<ButtonCommand>,
+    mut first_command: Option<ButtonCommand>,
     emit: &mut impl FnMut(ButtonRuntimeEvent),
 ) -> bool {
     if finish_shutdown_if_requested(shutdown, state, emit) {
@@ -159,10 +159,7 @@ pub(super) fn settle_due_presses(
     // already queued at the checkpoint. State transitions are separated from
     // synchronous handlers so unrelated actions cannot delay the deadline.
     let mut deferred = Vec::new();
-    let queued_limit = if let Some(command) = first_command {
-        process_command(state, command, *generation, &mut |event| {
-            deferred.push(event);
-        });
+    for _ in 0..EVENT_QUEUE_CAPACITY {
         if finish_deferred_shutdown_if_requested(shutdown, state, &due_presses, &mut deferred, emit)
         {
             return true;
@@ -170,19 +167,7 @@ pub(super) fn settle_due_presses(
         synchronize_generation(state, shared_generation, generation, &mut |event| {
             deferred.push(event);
         });
-        EVENT_QUEUE_CAPACITY - 1
-    } else {
-        EVENT_QUEUE_CAPACITY
-    };
-    for _ in 0..queued_limit {
-        if finish_deferred_shutdown_if_requested(shutdown, state, &due_presses, &mut deferred, emit)
-        {
-            return true;
-        }
-        synchronize_generation(state, shared_generation, generation, &mut |event| {
-            deferred.push(event);
-        });
-        let command = match events.try_recv() {
+        let command = match first_command.take().map_or_else(|| events.try_recv(), Ok) {
             Ok(command) => command,
             Err(mpsc::TryRecvError::Empty) => break,
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -198,15 +183,13 @@ pub(super) fn settle_due_presses(
         process_command(state, command, *generation, &mut |event| {
             deferred.push(event);
         });
-        if finish_deferred_shutdown_if_requested(shutdown, state, &due_presses, &mut deferred, emit)
-        {
-            return true;
-        }
-        synchronize_generation(state, shared_generation, generation, &mut |event| {
-            deferred.push(event);
-        });
     }
-
+    if finish_deferred_shutdown_if_requested(shutdown, state, &due_presses, &mut deferred, emit) {
+        return true;
+    }
+    synchronize_generation(state, shared_generation, generation, &mut |event| {
+        deferred.push(event);
+    });
     emit_selected_due_presses(state, &due_presses, Instant::now(), &mut |event| {
         deferred.push(event);
     });
@@ -325,7 +308,7 @@ pub(super) fn process_input(
                 emit(ButtonRuntimeEvent::Triggered { press, action });
             }
         }
-        ButtonInput::WheelWhilePressed { token } => state.wheel_moved(&token),
+        ButtonInput::HoldUsedWhilePressed { token } => state.hold_used(&token),
     }
 }
 

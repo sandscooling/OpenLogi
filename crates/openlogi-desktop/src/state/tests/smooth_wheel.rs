@@ -1,11 +1,7 @@
-//! Smooth wheel: the scrolling card's switch persists a per-device setting and
-//! reloads the agent, which diverts the wheel itself. Turning it on needs
-//! `0x2121` on the current link; turning it off never does.
 use super::fn_lock::drain;
 use super::*;
 use crate::services::ipc::Command;
 
-/// The known mouse, with or without a hi-res wheel on its current link.
 fn mouse_state(hires_wheel: bool) -> (AppState, tokio::sync::mpsc::UnboundedReceiver<Command>) {
     let mut inventory = direct_inventory([0xa3, 0x93, 0xca, 0xe0]);
     inventory.paired[0]
@@ -13,12 +9,7 @@ fn mouse_state(hires_wheel: bool) -> (AppState, tokio::sync::mpsc::UnboundedRece
         .as_mut()
         .expect("the fixture mouse has capabilities")
         .hires_wheel = hires_wheel;
-    let resolver = AssetResolver::new();
-    let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    let state = AppState::new(Sources {
-        inventories: &[inventory],
-        ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
-    });
+    let (state, mut receiver) = state_with_inventory(Config::ephemeral(), &[inventory]);
     drain(&mut receiver);
     (state, receiver)
 }
@@ -100,10 +91,6 @@ fn with_no_device_selected_nothing_is_saved() {
     assert!(state.config.devices.is_empty());
 }
 
-/// The glide only works on a smoothed wheel, so its dialogs turn both on or
-/// both off — in one save and one reload. Both are this mouse's own: the
-/// app-wide default stays as it is, and the override goes away once the
-/// mouse matches it again.
 #[test]
 fn the_glide_and_the_smooth_wheel_turn_on_and_off_together() {
     let (mut state, mut receiver) = mouse_state(true);

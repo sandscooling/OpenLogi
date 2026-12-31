@@ -14,14 +14,10 @@ use openlogi_core::hid::{
     BacklightStatus, DeviceRoute,
 };
 
-/// A keyboard lit at level 2 of 0–4 by its light sensor, offering every
-/// control.
-/// A test duration; the type guarantees every constructed value is legal.
 fn duration(seconds: u16) -> BacklightDuration {
     BacklightDuration::try_from(seconds).expect("a listed step is a valid duration")
 }
 
-/// The fixture keyboard's lights-on state, worked through one control.
 fn lit() -> BacklightState {
     BacklightState {
         enabled: true,
@@ -38,7 +34,6 @@ fn lit() -> BacklightState {
     }
 }
 
-/// The fixture device on its cable, with or without a backlight control.
 fn keyboard_inventory(backlight: bool) -> DeviceInventory {
     let mut inventory = direct_inventory([0xa3, 0x93, 0xca, 0xe0]);
     inventory.paired[0]
@@ -49,31 +44,10 @@ fn keyboard_inventory(backlight: bool) -> DeviceInventory {
     inventory
 }
 
-/// The same device moved onto a Bolt receiver: its key stays, its route does
-/// not.
-fn on_receiver(mut inventory: DeviceInventory) -> DeviceInventory {
-    inventory.receiver = ReceiverInfo {
-        name: "Bolt Receiver".to_string(),
-        vendor_id: 0x046d,
-        product_id: 0xc548,
-        unique_id: Some("82839805".to_string()),
-    };
-    inventory.paired[0].slot = 1;
-    inventory
-}
-
 fn keyboard_state(backlight: bool) -> (AppState, tokio::sync::mpsc::UnboundedReceiver<Command>) {
-    let resolver = AssetResolver::new();
-    let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
-    let state = AppState::new(Sources {
-        inventories: &[keyboard_inventory(backlight)],
-        ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
-    });
-    (state, receiver)
+    state_with_inventory(Config::ephemeral(), &[keyboard_inventory(backlight)])
 }
 
-/// Answer the backlight read the state has queued, returning the route it
-/// was asked on. Every other read is left unanswered.
 fn answer_backlight_read(
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
     reading: BacklightState,
@@ -89,8 +63,7 @@ fn answer_backlight_read(
     answered.expect("the state asked the keyboard for its backlight")
 }
 
-/// The backlight writes and config reloads among `commands` — what a change
-/// may send. The fixture device's other reads are retried on their own.
+/// The fixture device's other reads are retried on their own.
 fn writes(commands: Vec<Command>) -> Vec<Command> {
     commands
         .into_iter()
@@ -98,11 +71,9 @@ fn writes(commands: Vec<Command>) -> Vec<Command> {
         .collect()
 }
 
-/// The backlight changes among the queued commands, with the numbers they
-/// were sent under, oldest first.
 fn sent(
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
-) -> Vec<(BacklightChange, u64)> {
+) -> Vec<(BacklightChange, crate::state::WriteId)> {
     writes(drain(receiver))
         .into_iter()
         .filter_map(|command| match command {
@@ -119,25 +90,6 @@ fn backlight_reads(commands: &[Command]) -> usize {
         .count()
 }
 
-/// Install `state` with live swr-backed reads, as the app does, and have it
-/// read the selected device.
-fn install(state: AppState, cx: &mut gpui::TestAppContext) {
-    cx.update(|cx| {
-        let runtime: Arc<dyn swr_core::Runtime> = Arc::new(swr_gpui::GpuiRuntime::new(cx));
-        let client = swr_core::SwrClient::builder().build(runtime.clone());
-        let state = cx.new(|_| {
-            let mut state = state;
-            state.connect_device_reads(client, runtime);
-            state
-        });
-        AppState::set_global(state, cx);
-        AppState::load_current_device_reads(cx);
-    });
-    cx.run_until_parked();
-}
-
-/// Install a keyboard whose backlight read answered `reading`; returns its
-/// key and the route it was read on.
 fn installed_and_read(
     cx: &mut gpui::TestAppContext,
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
@@ -160,7 +112,7 @@ fn written(
     cx: &mut gpui::TestAppContext,
     key: &DeviceKey,
     route: &DeviceRoute,
-    write: u64,
+    write: crate::state::WriteId,
     result: Result<BacklightState, WriteError>,
 ) -> StateEvents {
     cx.update(|cx| {
@@ -185,14 +137,12 @@ fn a_change_targets_a_reading_that_accepts_it_and_is_altered_by_it() {
         change_target(&reading, BacklightChange::Level(4)),
         Some(lit().changed(BacklightChange::Level(4)))
     );
-    // Already lit: nothing to write.
     assert_eq!(
         change_target(&reading, BacklightChange::Enabled(true)),
         None
     );
     // A level the keyboard does not have.
     assert_eq!(change_target(&reading, BacklightChange::Level(5)), None);
-    // Already on the 30 second step: nothing to write. A shorter step is.
     assert_eq!(
         change_target(&reading, BacklightChange::Duration(duration(30))),
         None
@@ -201,7 +151,6 @@ fn a_change_targets_a_reading_that_accepts_it_and_is_altered_by_it() {
         change_target(&reading, BacklightChange::Duration(duration(15))),
         Some(lit().changed(BacklightChange::Duration(duration(15))))
     );
-    // A control this keyboard does not offer.
     let no_level = Load::Ready(Arc::new(BacklightState {
         controls: lit().controls & !BacklightControls::LEVEL,
         ..lit()
@@ -210,8 +159,10 @@ fn a_change_targets_a_reading_that_accepts_it_and_is_altered_by_it() {
     for unread in [
         Load::Unknown,
         Load::Loading,
-        Load::Failed("unreachable".to_string()),
-        Load::Unsupported("no backlight feature".to_string()),
+        Load::Failed(WriteError::AgentUnavailable),
+        Load::Unsupported(WriteError::FeatureUnsupported {
+            feature_hex: 0x1982,
+        }),
     ] {
         assert_eq!(
             change_target(&unread, BacklightChange::Enabled(false)),
@@ -308,7 +259,6 @@ fn the_read_back_replaces_the_prediction_and_a_refusal_re_reads(cx: &mut gpui::T
         panic!("one change sent");
     };
 
-    // The keyboard answers with what it really holds.
     let read_back = BacklightState {
         mode: BacklightMode::PermanentManual,
         status: BacklightStatus::PermanentManual,
@@ -321,7 +271,6 @@ fn the_read_back_replaces_the_prediction_and_a_refusal_re_reads(cx: &mut gpui::T
     );
     assert_eq!(current_load(cx), Load::Ready(Arc::new(read_back)));
 
-    // A refusal asks the keyboard again rather than leave a guess on screen.
     let _ = commit(cx, BacklightChange::Level(1));
     let [(_, second)] = sent(&mut receiver)[..] else {
         panic!("one change sent");
@@ -343,12 +292,17 @@ fn an_answer_no_read_is_on_is_dropped() {
 
     assert!(
         state
-            .apply_backlight_written(&key, &route, 1, Ok(lit()))
+            .apply_backlight_written(&key, &route, crate::state::WriteId::next(), Ok(lit()))
             .is_empty()
     );
     assert!(
         state
-            .apply_backlight_written(&key, &route, 1, Err(WriteError::AgentUnavailable))
+            .apply_backlight_written(
+                &key,
+                &route,
+                crate::state::WriteId::next(),
+                Err(WriteError::AgentUnavailable)
+            )
             .is_empty()
     );
 }
@@ -421,9 +375,9 @@ fn a_write_answered_after_a_route_change_is_dropped(cx: &mut gpui::TestAppContex
     );
 }
 
-/// The keyboard changes its backlight itself — its keys, the light sensor —
-/// and says so with a `0x1982` info broadcast, which the agent counts in
-/// `settings_revision`. The panel re-reads instead of showing the old level.
+/// The keyboard changes its backlight itself — its keys, the light sensor — and
+/// says so with a `0x1982` info broadcast, which the agent counts in
+/// `settings_revision`.
 #[gpui::test]
 fn a_change_the_keyboard_reports_re_reads_the_backlight(cx: &mut gpui::TestAppContext) {
     let (state, mut receiver) = keyboard_state(true);
@@ -450,10 +404,9 @@ fn a_change_the_keyboard_reports_re_reads_the_backlight(cx: &mut gpui::TestAppCo
     assert_eq!(current_load(cx), Load::Ready(Arc::new(dimmed)));
 }
 
-/// Two quick level clicks: the first one's answer arrives while the second is
-/// still being written. The panel keeps showing the second, so a third click
-/// back to the first level is a change to write, not a click on what is
-/// already shown.
+/// The first click's answer arrives while the second is still being written, so
+/// a third click back to the first level is a change to write, not a click on
+/// what is already shown.
 #[gpui::test]
 fn an_earlier_answer_keeps_a_later_click_shown_and_the_next_one_written(
     cx: &mut gpui::TestAppContext,
@@ -487,7 +440,7 @@ fn an_earlier_answer_keeps_a_later_click_shown_and_the_next_one_written(
 }
 
 /// The agent answers changes in the order they were sent; one that arrives
-/// after a newer change's answer anyway says nothing new and is dropped.
+/// after a newer change's answer anyway says nothing new.
 #[gpui::test]
 fn an_answer_older_than_one_already_taken_is_dropped(cx: &mut gpui::TestAppContext) {
     let (state, mut receiver) = keyboard_state(true);
@@ -508,8 +461,7 @@ fn an_answer_older_than_one_already_taken_is_dropped(cx: &mut gpui::TestAppConte
 }
 
 /// A re-read the keyboard's own broadcast started can answer with a reading
-/// taken before an unanswered change landed. The change stays shown until
-/// its own answer arrives.
+/// taken before an unanswered change landed.
 #[gpui::test]
 fn a_re_read_while_a_change_is_unanswered_keeps_the_change_shown(cx: &mut gpui::TestAppContext) {
     let (state, mut receiver) = keyboard_state(true);
@@ -537,9 +489,8 @@ fn a_re_read_while_a_change_is_unanswered_keeps_the_change_shown(cx: &mut gpui::
     assert_eq!(current_load(cx), Load::Ready(Arc::new(raised)));
 }
 
-/// The answer to a change is what the keyboard holds, even when that is not
-/// what the change asked for — its battery saving may have dimmed it since.
-/// An answered change is no longer applied over it.
+/// The keyboard may hold something other than what the change asked for — its
+/// battery saving may have dimmed it since.
 #[gpui::test]
 fn the_answer_to_a_change_shows_what_the_keyboard_holds(cx: &mut gpui::TestAppContext) {
     let (state, mut receiver) = keyboard_state(true);

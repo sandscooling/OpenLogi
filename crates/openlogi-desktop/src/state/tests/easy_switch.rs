@@ -11,8 +11,6 @@ use openlogi_core::hid::{
     DeviceRoute, EasySwitchHosts, EasySwitchSlot, HostConnection, HostOsInfo, HostOsKind,
 };
 
-/// A keyboard on channel 1 of three: this Mac over Bluetooth, a laptop on a
-/// Bolt receiver, and an empty channel. Names fit 16 bytes.
 fn hosts() -> EasySwitchHosts {
     let slot = |index, connection, name: Option<&str>| EasySwitchSlot {
         index,
@@ -38,7 +36,6 @@ fn hosts() -> EasySwitchHosts {
     }
 }
 
-/// `hosts` with channel `slot` showing `name`.
 fn named(mut hosts: EasySwitchHosts, slot: u8, name: &str) -> EasySwitchHosts {
     hosts
         .slots
@@ -49,7 +46,6 @@ fn named(mut hosts: EasySwitchHosts, slot: u8, name: &str) -> EasySwitchHosts {
     hosts
 }
 
-/// The fixture device on its cable, with or without Easy-Switch hosts.
 fn keyboard_inventory(easy_switch: bool) -> DeviceInventory {
     let mut inventory = direct_inventory([0xa3, 0x93, 0xca, 0xe0]);
     inventory.paired[0]
@@ -60,31 +56,10 @@ fn keyboard_inventory(easy_switch: bool) -> DeviceInventory {
     inventory
 }
 
-/// The same device moved onto a Bolt receiver: its key stays, its route does
-/// not.
-fn on_receiver(mut inventory: DeviceInventory) -> DeviceInventory {
-    inventory.receiver = ReceiverInfo {
-        name: "Bolt Receiver".to_string(),
-        vendor_id: 0x046d,
-        product_id: 0xc548,
-        unique_id: Some("82839805".to_string()),
-    };
-    inventory.paired[0].slot = 1;
-    inventory
-}
-
 fn keyboard_state(easy_switch: bool) -> (AppState, tokio::sync::mpsc::UnboundedReceiver<Command>) {
-    let resolver = AssetResolver::new();
-    let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
-    let state = AppState::new(Sources {
-        inventories: &[keyboard_inventory(easy_switch)],
-        ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
-    });
-    (state, receiver)
+    state_with_inventory(Config::ephemeral(), &[keyboard_inventory(easy_switch)])
 }
 
-/// Answer the Easy-Switch read the state has queued, returning the route it
-/// was asked on. Every other read is left unanswered.
 fn answer_hosts_read(
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
     reading: &EasySwitchHosts,
@@ -100,7 +75,6 @@ fn answer_hosts_read(
     answered.expect("the state asked the device for its Easy-Switch hosts")
 }
 
-/// The renames and config reloads among `commands` — what a rename may send.
 /// The fixture device's other reads are retried on their own.
 fn writes(commands: Vec<Command>) -> Vec<Command> {
     commands
@@ -114,10 +88,10 @@ fn writes(commands: Vec<Command>) -> Vec<Command> {
         .collect()
 }
 
-/// The renames among the queued commands — slot, name and the number they
-/// were sent under — oldest first. Panics on a config reload: a rename never
-/// touches `config.toml`.
-fn sent(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> Vec<(u8, String, u64)> {
+/// Panics on a config reload: a rename never touches `config.toml`.
+fn sent(
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+) -> Vec<(u8, String, crate::state::WriteId)> {
     writes(drain(receiver))
         .into_iter()
         .map(|command| match command {
@@ -136,25 +110,6 @@ fn hosts_reads(commands: &[Command]) -> usize {
         .count()
 }
 
-/// Install `state` with live swr-backed reads, as the app does, and have it
-/// read the selected device.
-fn install(state: AppState, cx: &mut gpui::TestAppContext) {
-    cx.update(|cx| {
-        let runtime: Arc<dyn swr_core::Runtime> = Arc::new(swr_gpui::GpuiRuntime::new(cx));
-        let client = swr_core::SwrClient::builder().build(runtime.clone());
-        let state = cx.new(|_| {
-            let mut state = state;
-            state.connect_device_reads(client, runtime);
-            state
-        });
-        AppState::set_global(state, cx);
-        AppState::load_current_device_reads(cx);
-    });
-    cx.run_until_parked();
-}
-
-/// Install a keyboard whose Easy-Switch read answered `reading`; returns its
-/// key and the route it was read on.
 fn installed_and_read(
     cx: &mut gpui::TestAppContext,
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
@@ -181,7 +136,7 @@ fn renamed(
     cx: &mut gpui::TestAppContext,
     key: &DeviceKey,
     route: &DeviceRoute,
-    write: u64,
+    write: crate::state::WriteId,
     result: Result<EasySwitchHosts, WriteError>,
 ) -> StateEvents {
     cx.update(|cx| {
@@ -312,9 +267,6 @@ fn a_rename_the_reading_does_not_take_writes_nothing(cx: &mut gpui::TestAppConte
     );
 }
 
-/// A receiver keyboard that falls asleep, leaves range or is switched to
-/// another computer keeps its route but answers nothing: its last reading
-/// stays on the card, and a rename is not sent until it is back.
 #[gpui::test]
 fn an_offline_receiver_device_keeps_its_channels_and_takes_no_rename(
     cx: &mut gpui::TestAppContext,
@@ -346,9 +298,9 @@ fn an_offline_receiver_device_keeps_its_channels_and_takes_no_rename(
     assert_eq!(current_load(cx), Load::Ready(Arc::new(hosts())));
 }
 
-/// A dialog opened for one keyboard and saved after another was selected
-/// must not write either: the rename names a device that is not on screen,
-/// and its reading is on its own connection, not the selected one's.
+/// A dialog opened for one keyboard can be saved after another was selected:
+/// the rename then names a device that is not on screen, and its reading is on
+/// its own connection, not the selected one's.
 #[gpui::test]
 fn a_rename_for_a_device_no_longer_selected_writes_nothing(cx: &mut gpui::TestAppContext) {
     let resolver = AssetResolver::new();
@@ -403,7 +355,6 @@ fn the_read_back_replaces_the_shown_name_and_a_refusal_is_kept_and_re_reads(
         panic!("one rename sent");
     };
 
-    // The device answers with what it really holds.
     let read_back = named(hosts(), 0, "Desk-2");
     assert_eq!(
         renamed(cx, &key, &route, first, Ok(read_back.clone())),
@@ -411,8 +362,6 @@ fn the_read_back_replaces_the_shown_name_and_a_refusal_is_kept_and_re_reads(
     );
     assert_eq!(current_load(cx), Load::Ready(Arc::new(read_back.clone())));
 
-    // A refusal is kept for the card and asks the device again rather than
-    // leave the new name on screen.
     let _ = rename(cx, &key, 1, "Work");
     let [(1, _, second)] = sent(&mut receiver)[..] else {
         panic!("one rename sent");
@@ -432,7 +381,6 @@ fn the_read_back_replaces_the_shown_name_and_a_refusal_is_kept_and_re_reads(
     cx.run_until_parked();
     assert_eq!(hosts_reads(&drain(&mut receiver)), 1);
 
-    // The next rename clears it.
     let _ = rename(cx, &key, 1, "Work");
     assert_eq!(current_refusal(cx), None);
 }
@@ -446,12 +394,22 @@ fn an_answer_no_read_is_on_is_dropped() {
 
     assert!(
         state
-            .apply_easy_switch_host_renamed(&key, &route, 1, Ok(hosts()))
+            .apply_easy_switch_host_renamed(
+                &key,
+                &route,
+                crate::state::WriteId::next(),
+                Ok(hosts())
+            )
             .is_empty()
     );
     assert!(
         state
-            .apply_easy_switch_host_renamed(&key, &route, 1, Err(WriteError::AgentUnavailable))
+            .apply_easy_switch_host_renamed(
+                &key,
+                &route,
+                crate::state::WriteId::next(),
+                Err(WriteError::AgentUnavailable)
+            )
             .is_empty()
     );
     assert_eq!(state.current_host_rename_refusal(), None);
@@ -506,9 +464,8 @@ fn a_rename_answered_after_a_route_change_is_dropped(cx: &mut gpui::TestAppConte
     );
 }
 
-/// Refresh the inventory to `inventory` without starting the selected
-/// device's reads again, as between an inventory change and the reads it
-/// leads to. Whatever the refresh itself queued is dropped.
+/// Does not start the selected device's reads again, as between an inventory
+/// change and the reads it leads to.
 fn refresh(
     cx: &mut gpui::TestAppContext,
     receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
@@ -527,9 +484,8 @@ fn refresh(
     route
 }
 
-/// Moving the device drops the reading it had over the cable; until its
-/// receiver connection is read, there is nothing to show a rename on or match
-/// its answer to.
+/// Until the receiver connection is read, there is nothing to show a rename on
+/// or match its answer to.
 #[gpui::test]
 fn a_rename_before_the_read_follows_the_device_to_its_new_connection_writes_nothing(
     cx: &mut gpui::TestAppContext,
@@ -544,8 +500,7 @@ fn a_rename_before_the_read_follows_the_device_to_its_new_connection_writes_noth
     assert_eq!(current_load(cx), Load::Unknown);
 }
 
-/// A device re-probed without `0x1815` keeps its old reading cached, but
-/// takes no rename on it.
+/// A device re-probed without `0x1815` keeps its old reading cached.
 #[gpui::test]
 fn a_device_that_stops_reporting_easy_switch_takes_no_rename(cx: &mut gpui::TestAppContext) {
     let (state, mut receiver) = keyboard_state(true);
@@ -559,8 +514,6 @@ fn a_device_that_stops_reporting_easy_switch_takes_no_rename(cx: &mut gpui::Test
     assert!(sent(&mut receiver).is_empty());
 }
 
-/// Two quick renames: the first one's answer arrives while the second is
-/// still being written. The card keeps showing the second.
 #[gpui::test]
 fn an_earlier_answer_keeps_a_later_rename_shown(cx: &mut gpui::TestAppContext) {
     let (state, mut receiver) = keyboard_state(true);
@@ -580,7 +533,7 @@ fn an_earlier_answer_keeps_a_later_rename_shown(cx: &mut gpui::TestAppContext) {
 }
 
 /// The agent answers renames in the order they were sent; one that arrives
-/// after a newer rename's answer anyway says nothing new and is dropped.
+/// after a newer rename's answer anyway says nothing new.
 #[gpui::test]
 fn an_answer_older_than_one_already_taken_is_dropped(cx: &mut gpui::TestAppContext) {
     let (state, mut receiver) = keyboard_state(true);
@@ -604,7 +557,7 @@ fn an_answer_older_than_one_already_taken_is_dropped(cx: &mut gpui::TestAppConte
 }
 
 /// The re-read a refused rename starts can answer before a later rename has
-/// landed. The later name stays shown until its own answer arrives.
+/// landed.
 #[gpui::test]
 fn a_re_read_while_a_rename_is_unanswered_keeps_it_shown(cx: &mut gpui::TestAppContext) {
     let (state, mut receiver) = keyboard_state(true);

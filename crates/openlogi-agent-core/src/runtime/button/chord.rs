@@ -15,8 +15,8 @@
 //!   member ends, so cancellation and shutdown balance it like any other press.
 //! - The deadline, the press's own release, or any other press commits it.
 //!   Only an `Immediate` solo owes anything then, because only that was held
-//!   back. A long press, wheel hold or gesture decides at release anyway, so
-//!   its window adds no lag.
+//!   back. A long press, wheel hold, drag hold or gesture decides at release
+//!   anyway, so its window adds no lag.
 //! - Cancellation ends it with the press, and a held-back solo never fires.
 //!
 //! The new press commits every open window, so at most one is open at a time

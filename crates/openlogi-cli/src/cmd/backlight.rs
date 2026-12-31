@@ -8,7 +8,6 @@ use std::io::{self, Write};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
-use openlogi_core::device::Capabilities;
 use openlogi_core::hid::backlight::max_backlight_level;
 use openlogi_core::hid::{
     BacklightChange, BacklightControls, BacklightDuration, BacklightMode, BacklightState,
@@ -74,9 +73,8 @@ pub enum BacklightAction {
     },
 }
 
-/// Reject a duration that is not one the keyboard can store, so a typo never
-/// reaches the write layer — the validated type makes it unrepresentable
-/// before `update_backlight` is even called.
+/// A typo never reaches the write layer: the validated type makes it
+/// unrepresentable before `update_backlight` is even called.
 fn duration_seconds(raw: &str) -> Result<BacklightDuration, String> {
     raw.parse::<u16>()
         .ok()
@@ -94,7 +92,6 @@ fn duration_rejected() -> String {
 }
 
 impl BacklightAction {
-    /// The change this action writes, or `None` for a read.
     fn change(&self) -> Option<BacklightChange> {
         match *self {
             Self::Status => None,
@@ -177,74 +174,35 @@ fn select_device(snapshot: &AgentSnapshot, query: Option<&str>) -> Result<(Devic
     let devices: Vec<_> = snapshot
         .inventory
         .iter()
-        .flat_map(|inventory| {
-            inventory
-                .paired
-                .iter()
-                .filter(|device| device.online)
-                .map(|device| {
-                    (
-                        DeviceRoute::for_slot(inventory, device.slot),
-                        device
-                            .codename
-                            .clone()
-                            .unwrap_or_else(|| format!("Slot {}", device.slot)),
-                        device.capabilities.as_ref(),
-                    )
-                })
-        })
+        .flat_map(super::device_select::online_candidates)
         .collect();
-    let needle = query.map(str::to_lowercase);
-    let matches: Vec<_> = devices
-        .iter()
-        .filter(|(_, name, caps)| {
-            needle.as_ref().map_or_else(
-                || caps.is_some_and(|caps: &Capabilities| caps.backlight),
-                |needle| name.to_lowercase().contains(needle),
-            )
-        })
-        .collect();
-    let selected = if let [selected] = matches.as_slice() {
-        *selected
+    let name = if let Some(query) = query {
+        query
     } else {
-        let reason = if matches.is_empty() {
-            "no matching online backlight device"
-        } else {
-            "ambiguous backlight device selection"
-        };
-        let list = devices
+        let matches: Vec<_> = devices
             .iter()
-            .map(|(route, name, _)| {
-                format!(
-                    "  - {name} ({})",
-                    route
-                        .as_ref()
-                        .map_or_else(|| "route unavailable".into(), ToString::to_string)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        bail!(
-            "{reason}; use --device <unique name substring>. Automatic selection requires measured backlight support.\nOnline HID++ devices:\n{list}"
-        );
+            .filter(|device| device.capabilities.is_some_and(|caps| caps.backlight))
+            .collect();
+        match matches.as_slice() {
+            [only] => &only.name,
+            [] => bail!(
+                "no matching online backlight device; automatic selection requires measured backlight support; use --device <name>"
+            ),
+            _ => {
+                bail!("ambiguous backlight device selection; use --device <unique name substring>")
+            }
+        }
     };
-    let (route, name, caps) = selected;
-    let route = route
-        .as_ref()
-        .context("selected device has no resolvable agent route")?;
-    // Distinct names cannot disambiguate identical direct VID/PID routes.
-    if devices
+    let (route, name) = super::device_select::select_named_device(&devices, name)
+        .context("no matching unique online backlight device")?;
+    let caps = devices
         .iter()
-        .filter(|(candidate, _, _)| candidate.as_ref() == Some(route))
-        .count()
-        != 1
-    {
-        bail!("ambiguous agent route for {name} ({route}); no operation was attempted");
-    }
+        .find(|device| device.route.as_ref() == Some(&route))
+        .and_then(|device| device.capabilities);
     if caps.is_some_and(|caps| !caps.backlight) {
         bail!("{name} does not advertise HID++ Backlight2 support");
     }
-    Ok((route.clone(), name.clone()))
+    Ok((route, name))
 }
 
 /// Whether `change` writes the stored mode back as it was read.
@@ -269,7 +227,6 @@ fn print_state(out: &mut impl Write, label: &str, state: BacklightState) -> io::
     )
 }
 
-/// The timer this keyboard reports, or that it does not offer one.
 fn duration_label(state: BacklightState) -> String {
     match state.duration {
         Some(timer) => format!("{}s", timer.seconds()),
@@ -277,7 +234,6 @@ fn duration_label(state: BacklightState) -> String {
     }
 }
 
-/// The subcommands beyond `on` / `off` this keyboard accepts.
 fn offers(controls: BacklightControls) -> String {
     let offered: Vec<&str> = [
         (BacklightControls::AUTOMATIC, "auto"),
@@ -319,7 +275,6 @@ fn status_label(status: BacklightStatus) -> &'static str {
 mod tests {
     use super::*;
 
-    /// A test duration; the type guarantees every constructed value is legal.
     fn duration(seconds: u16) -> BacklightDuration {
         BacklightDuration::try_from(seconds).expect("a listed step is a valid duration")
     }

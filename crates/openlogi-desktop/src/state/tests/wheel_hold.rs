@@ -1,13 +1,9 @@
-//! Wheel-hold: the inspector's switch for Back/Forward persists a binding
-//! shape and reloads the agent; it needs measured raw-wheel support to turn
-//! on, and it lives only in the global profile.
 use openlogi_core::binding::{Binding, WheelHoldBinding};
 
 use super::fn_lock::drain;
 use super::*;
 use crate::services::ipc::Command;
 
-/// The known mouse, with or without raw wheel on Back/Forward.
 fn mouse_state(raw_wheel: bool) -> (AppState, tokio::sync::mpsc::UnboundedReceiver<Command>) {
     let mut inventory = direct_inventory([0xa3, 0x93, 0xca, 0xe0]);
     inventory.paired[0]
@@ -15,12 +11,7 @@ fn mouse_state(raw_wheel: bool) -> (AppState, tokio::sync::mpsc::UnboundedReceiv
         .as_mut()
         .expect("the fixture mouse has capabilities")
         .virtual_thumbwheel = raw_wheel;
-    let resolver = AssetResolver::new();
-    let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    let state = AppState::new(Sources {
-        inventories: &[inventory],
-        ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
-    });
+    let (state, mut receiver) = state_with_inventory(Config::ephemeral(), &[inventory]);
     drain(&mut receiver);
     (state, receiver)
 }

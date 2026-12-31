@@ -1,19 +1,13 @@
-//! HID++ `0x8300 Sidetone` reads and writes: how much of a headset's
-//! microphone it plays back into its own earcups.
-//!
 //! The headset keeps the level across power cycles (measured on a G535), so
 //! nothing here is saved or written again on reconnect.
 
-use std::sync::Arc;
-
 use hidpp::{
-    channel::HidppChannel, device::Device, feature::CreatableFeature,
-    feature::sidetone::SidetoneFeature, protocol::v20::Hidpp20Error,
+    feature::CreatableFeature, feature::sidetone::SidetoneFeature, protocol::v20::Hidpp20Error,
 };
 use openlogi_core::hid::SidetoneLevel;
 use tracing::debug;
 
-use super::{HidppOperation, WriteError, classify_hidpp_error, open_feature, with_route};
+use super::{HidppOperation, WriteError, classify_hidpp_error, with_route};
 use crate::SharedChannel;
 use crate::backend::HidBackend;
 use crate::channel::route::DeviceRoute;
@@ -23,43 +17,38 @@ pub async fn get_sidetone(
     backend: &dyn HidBackend,
     route: &DeviceRoute,
 ) -> Result<SidetoneLevel, WriteError> {
-    let index = route.device_index();
     with_route(backend, route, move |channel| async move {
-        let feature = open_sidetone_feature(&channel, index).await?;
-        read(&feature).await
+        get_sidetone_on(&channel).await
     })
     .await
 }
 
-/// Write `level` to the headset `route` reaches and return the level it
-/// confirms.
+/// Write `level` to the headset `route` reaches and return the level it confirms.
 pub async fn set_sidetone(
     backend: &dyn HidBackend,
     route: &DeviceRoute,
     level: SidetoneLevel,
 ) -> Result<SidetoneLevel, WriteError> {
-    let index = route.device_index();
     with_route(backend, route, move |channel| async move {
-        let feature = open_sidetone_feature(&channel, index).await?;
-        write(&feature, index, level).await
+        set_sidetone_on(&channel, level).await
     })
     .await
 }
 
 /// Read the sidetone level on an already-open [`SharedChannel`].
 pub async fn get_sidetone_on(shared: &SharedChannel) -> Result<SidetoneLevel, WriteError> {
-    let feature = open_sidetone_feature(shared.channel(), shared.device_index()).await?;
+    let feature = shared.open_feature::<SidetoneFeature>().await?;
     read(&feature).await
 }
 
-/// Write `level` on an already-open [`SharedChannel`] and return the level
-/// the headset confirms.
+/// Write `level` on an already-open [`SharedChannel`] and return the level the
+/// headset confirms.
 pub async fn set_sidetone_on(
     shared: &SharedChannel,
     level: SidetoneLevel,
 ) -> Result<SidetoneLevel, WriteError> {
     let index = shared.device_index();
-    let feature = open_sidetone_feature(shared.channel(), index).await?;
+    let feature = shared.open_feature::<SidetoneFeature>().await?;
     write(&feature, index, level).await
 }
 
@@ -95,16 +84,6 @@ fn parse(raw: u8, operation: HidppOperation) -> Result<SidetoneLevel, WriteError
 
 fn classify(error: Hidpp20Error, operation: HidppOperation) -> WriteError {
     classify_hidpp_error(error, operation, SidetoneFeature::ID)
-}
-
-async fn open_sidetone_feature(
-    channel: &Arc<HidppChannel>,
-    index: u8,
-) -> Result<Arc<SidetoneFeature>, WriteError> {
-    let mut device = Device::new(Arc::clone(channel), index)
-        .await
-        .map_err(|_| WriteError::DeviceUnreachable { index })?;
-    open_feature::<SidetoneFeature>(&mut device).await
 }
 
 #[cfg(test)]

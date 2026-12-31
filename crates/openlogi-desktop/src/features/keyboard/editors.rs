@@ -50,7 +50,48 @@ pub enum PowerUserKind {
     Workflow,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextEditorKind {
+    TypeText,
+    RunAppleScript,
+    RunShellCommand,
+}
+
+impl TextEditorKind {
+    pub(crate) const fn power_user_kind(self) -> PowerUserKind {
+        match self {
+            Self::TypeText => PowerUserKind::TypeText,
+            Self::RunAppleScript => PowerUserKind::RunAppleScript,
+            Self::RunShellCommand => PowerUserKind::RunShellCommand,
+        }
+    }
+
+    /// The keyboard editor commits text directly, including empty text.
+    pub(crate) fn action(self, text: String) -> Action {
+        match self {
+            Self::TypeText => Action::TypeText(text),
+            Self::RunAppleScript => Action::RunAppleScript(text),
+            Self::RunShellCommand => Action::RunShellCommand(text),
+        }
+    }
+
+    /// Add-field editors require content; a command must contain more than whitespace.
+    pub(crate) fn parse(self, text: String) -> Option<Action> {
+        let empty = if self == Self::RunShellCommand {
+            text.trim().is_empty()
+        } else {
+            text.is_empty()
+        };
+        (!empty).then(|| self.action(text))
+    }
+}
+
 impl PowerUserKind {
+    /// AppleScript is executable only by the macOS injector.
+    pub(crate) fn is_available(self) -> bool {
+        self != Self::RunAppleScript || cfg!(target_os = "macos")
+    }
+
     pub(crate) fn heading_key(self) -> &'static str {
         match self {
             Self::CustomShortcut => "action_ring.custom_shortcut",
@@ -96,7 +137,6 @@ pub(crate) fn workflow_editor_seed(action: Option<&Action>) -> Vec<WorkflowStep>
     }
 }
 
-/// Render the editor card for `editor`, replacing the panel's action list.
 pub(super) fn editor_card(
     target: KeyTarget,
     editor: &EditorState,
@@ -110,39 +150,28 @@ pub(super) fn editor_card(
         EditorState::Workflow { steps, .. } => {
             workflow_editor_card(target, steps.clone(), view, pal)
         }
-        EditorState::Application { input, invalid, .. } => match input.clone() {
-            Some(state) => application_editor_card(target, state, *invalid, view, pal),
-            None => compact_panel(pal)
-                .w(px(300.))
-                .child(title(tr!("keyboard.editor_unavailable"), pal)),
-        },
-        EditorState::CustomShortcut { input, invalid, .. } => match input.clone() {
-            Some(state) => text_editor_card(
-                target,
-                PowerUserKind::CustomShortcut,
-                state,
-                *invalid,
-                view,
-                pal,
-            ),
-            None => compact_panel(pal)
-                .w(px(300.))
-                .child(title(tr!("keyboard.editor_unavailable"), pal)),
-        },
-        EditorState::Text { kind, input, .. } => match input.clone() {
-            Some(state) => {
-                text_editor_card(target, kind.power_user_kind(), state, false, view, pal)
-            }
-            None => compact_panel(pal)
-                .w(px(300.))
-                .child(title(tr!("keyboard.editor_unavailable"), pal)),
-        },
+        EditorState::Application { input, invalid, .. } => {
+            application_editor_card(target, input.clone(), *invalid, view, pal)
+        }
+        EditorState::CustomShortcut { input, invalid, .. } => text_editor_card(
+            target,
+            PowerUserKind::CustomShortcut,
+            input.clone(),
+            *invalid,
+            view,
+            pal,
+        ),
+        EditorState::Text { kind, input, .. } => text_editor_card(
+            target,
+            kind.power_user_kind(),
+            input.clone(),
+            false,
+            view,
+            pal,
+        ),
     }
 }
 
-/// The Custom Shortcut / TypeText / RunAppleScript / RunShellCommand editors
-/// share a single text field; only the commit wrapping differs. Save rejects a
-/// shortcut that does not parse, and `invalid` then shows the field's error.
 fn text_editor_card(
     target: KeyTarget,
     kind: PowerUserKind,
@@ -183,8 +212,6 @@ fn text_editor_card(
         )
 }
 
-/// The mouse inspector's "Open Application or Folder" editor, committing to
-/// the key on Add, with a Cancel back to the list.
 fn application_editor_card(
     target: KeyTarget,
     text_state: Entity<InputState>,
@@ -267,7 +294,6 @@ fn keep_application_name(bound: Option<Action>, picked: Action) -> Action {
     }
 }
 
-/// Cancel (back to list) + Save (commit the drafted text).
 fn editor_action_row(target: KeyTarget, view: &Entity<FunctionRowView>) -> impl IntoElement {
     let view_save = view.clone();
     let view_cancel = view.clone();
@@ -314,7 +340,6 @@ fn editor_action_row(target: KeyTarget, view: &Entity<FunctionRowView>) -> impl 
         )
 }
 
-/// The Workflow editor: a list of steps with add/remove.
 fn workflow_editor_card(
     target: KeyTarget,
     steps: Vec<WorkflowStep>,
@@ -392,7 +417,6 @@ fn workflow_editor_card(
         )
 }
 
-/// One Workflow step row: type chip + payload preview + remove button.
 #[derive(IntoElement)]
 struct WorkflowStepRow {
     idx: usize,
@@ -462,10 +486,8 @@ impl RenderOnce for WorkflowStepRow {
     }
 }
 
-/// The step's visible/announced payload preview — a text step's content, a
-/// key combo's rendered label, or a delay's duration. Shared by
-/// [`step_preview`] (sighted) and [`WorkflowStepRow`]'s accessible name
-/// (screen readers), so both stay in sync.
+/// Shared by [`step_preview`] (sighted) and [`WorkflowStepRow`]'s accessible
+/// name (screen readers), so both stay in sync.
 fn step_preview_text(step: &WorkflowStep) -> String {
     match step {
         WorkflowStep::TypeText(s) => {
@@ -522,8 +544,6 @@ mod tests {
         );
     }
 
-    /// The Custom Shortcut editor reopens on the bound chord, written so Save
-    /// parses it back to the same chord.
     #[test]
     fn custom_shortcut_seed_parses_back_to_the_bound_chord() {
         let combo: KeyCombo = "Win+Shift+S".parse().expect("a valid chord");

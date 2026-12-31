@@ -1,16 +1,13 @@
-//! Fixture manifest and typed identity ledger.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::schema::{validate_name, validate_version};
 use super::{
-    FIXTURE_SCHEMA_VERSION, FixtureError, SyntheticIdentityKind, classify_synthetic_identity_bytes,
+    FixtureError, SyntheticIdentityKind, classify_synthetic_identity_bytes,
     classify_synthetic_profile_identity, unifying_receiver_route,
 };
 
-/// Fixture-scoped manifest and identity ledger.
-///
 /// This schema contains no provenance, host paths, timestamps, original
 /// identities, or hashes. Exact typed occurrences are the evidence contract;
 /// there is deliberately no `sanitized` boolean.
@@ -23,8 +20,7 @@ pub struct FixtureManifest {
     pub id: String,
     /// [`super::DeviceProfile::id`] this manifest describes.
     pub profile_id: String,
-    /// Named cassette relationships. An empty list truthfully describes a
-    /// profile-only synthetic fixture.
+    /// An empty list truthfully describes a profile-only synthetic fixture.
     pub cases: Vec<FixtureCase>,
     /// Logical principals and every identity representation attributed to them.
     pub identity_ledger: Vec<IdentityLedgerEntry>,
@@ -237,19 +233,13 @@ pub enum ProfileIdentityField {
 impl FixtureManifest {
     /// Validate schema, logical relationships, synthetic values, and occurrence declarations.
     pub fn validate(&self) -> Result<(), FixtureError> {
-        if self.schema_version != FIXTURE_SCHEMA_VERSION {
-            return Err(FixtureError::UnsupportedSchema {
-                asset: "fixture manifest",
-                actual: self.schema_version,
-                supported: FIXTURE_SCHEMA_VERSION,
-            });
-        }
-        validate_name("id", &self.id)?;
-        validate_name("profile_id", &self.profile_id)?;
+        validate_version("fixture manifest", self.schema_version)?;
+        validate_name("fixture manifest", "id", &self.id)?;
+        validate_name("fixture manifest", "profile_id", &self.profile_id)?;
 
         let mut principals = BTreeMap::new();
         for entry in &self.identity_ledger {
-            validate_name("principal id", entry.principal.id())?;
+            validate_name("fixture manifest", "principal id", entry.principal.id())?;
             if principals
                 .insert(entry.principal.id(), &entry.principal)
                 .is_some()
@@ -306,8 +296,8 @@ fn validate_cases<'a>(
 ) -> Result<BTreeMap<&'a str, &'a FixtureCase>, FixtureError> {
     let mut cases = BTreeMap::new();
     for case in case_list {
-        validate_name("case name", &case.name)?;
-        validate_name("case channel", &case.channel)?;
+        validate_name("fixture manifest", "case name", &case.name)?;
+        validate_name("fixture manifest", "case channel", &case.channel)?;
         if cases.insert(case.name.as_str(), case).is_some() {
             return invalid(format!("duplicate fixture case {}", case.name));
         }
@@ -657,14 +647,6 @@ pub(super) fn case_relates_principal(
             principal == device
                 || receiver_for(device).is_some_and(|receiver| receiver == principal)
         }
-    }
-}
-
-fn validate_name(field: &str, value: &str) -> Result<(), FixtureError> {
-    if value.trim().is_empty() {
-        invalid(format!("{field} must not be empty"))
-    } else {
-        Ok(())
     }
 }
 

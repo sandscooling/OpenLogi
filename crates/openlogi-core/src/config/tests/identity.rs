@@ -1,5 +1,3 @@
-//! Device identity as it is persisted: what is kept, what is stripped, and custom names.
-
 use super::*;
 
 #[test]
@@ -15,36 +13,15 @@ fn device_identity_roundtrips_and_is_iterable() {
         capabilities: Capabilities {
             buttons: true,
             pointer: true,
-            lighting: false,
-            scroll_inversion: false,
             hires_wheel: true,
-            thumbwheel: false,
-            haptic_feedback: false,
-            haptic_panel: false,
             dpi_gestures: true,
-            fn_lock: false,
-            os_layout: false,
-            report_rate: false,
-            backlight: false,
-            easy_switch: false,
-            virtual_thumbwheel: false,
-            pointer_scaling: false,
-            force_sensing: false,
-            disable_keys: false,
-            onboard_profiles: false,
-            button_spy: false,
-            sidetone: false,
-            g_keys: false,
-            m_keys: false,
-            macro_record: false,
-            change_host: false,
+            ..Capabilities::default()
         },
         light_capabilities: None,
         driver_id: None,
         registry_model_id: None,
     };
     cfg.set_device_identity("2b034", mouse.clone());
-    // Recording an identity must not disturb unrelated per-device state.
     cfg.set_binding(
         "2b034",
         ButtonId::Back,

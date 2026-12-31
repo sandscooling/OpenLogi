@@ -19,6 +19,7 @@ use super::{
 };
 use crate::flow::devices::LocalDevices;
 use crate::flow::follow_up::{FollowUp, Validity};
+use crate::flow::runtime::clipboard::ClipboardSync;
 use crate::flow::runtime::hello;
 use crate::flow::test_support::{
     KEYBOARD, MOUSE, config, configured, no_hardware, peer, record, unit_identity,
@@ -28,7 +29,6 @@ mod busy_receiver;
 
 const WAIT: Duration = Duration::from_secs(5);
 
-/// A scripted write: counts that it started, then takes `delay`.
 struct FakeSwitch {
     started: Arc<AtomicUsize>,
     delay: Duration,
@@ -42,7 +42,6 @@ impl Switch for FakeSwitch {
     }
 }
 
-/// Two endpoints over loopback, connected.
 struct Pair {
     _endpoints: (FlowEndpoint, FlowEndpoint),
     sender: Arc<FlowConnection>,
@@ -59,14 +58,14 @@ async fn pair() -> Pair {
         loopback,
         local,
         PeerTrust::pinned([remote_key]),
-        hello(local_key),
+        hello(local_key, &[]),
     )
     .expect("bind the sender");
     let peer = FlowEndpoint::bind(
         loopback,
         remote,
         PeerTrust::pinned([local_key]),
-        hello(remote_key),
+        hello(remote_key, &[]),
     )
     .expect("bind the peer");
     let address = peer.local_addr().expect("peer address");
@@ -84,20 +83,17 @@ async fn pair() -> Pair {
 
 struct Run {
     started: Arc<AtomicUsize>,
-    /// Controls the device-I/O gate the writes check; it starts open.
+    /// Starts open.
     io: DeviceIoSignal,
     result: oneshot::Sender<proto::HandoffResult>,
     stop: watch::Sender<bool>,
     report: tokio::task::JoinHandle<SendReport>,
 }
 
-/// Start negotiating transfer `transfer_id` for two devices whose writes take
-/// `delay`.
 fn start(pair: &Pair, transfer_id: u64, delay: Duration, stopped: bool) -> Run {
     start_following(pair, transfer_id, delay, stopped, None)
 }
 
-/// [`start`] for devices that follow an earlier crossing when `follows` is set.
 fn start_following(
     pair: &Pair,
     transfer_id: u64,
@@ -121,7 +117,7 @@ fn start_following(
     entry.velocity.get_or_insert_default().x = -1.0;
     let negotiation = Negotiation {
         connection: Arc::clone(&pair.sender),
-        transfer_id,
+        transfer_id: crate::flow::handoff::TransferId::new(transfer_id).unwrap(),
         entry,
         switches: vec![
             (unit_identity(0x0a), switch()),
@@ -129,6 +125,7 @@ fn start_following(
         ],
         result: result_rx,
         follows,
+        clipboard: ClipboardSync::default(),
         stop: stop_rx,
         device_io,
     };
@@ -141,7 +138,6 @@ fn start_following(
     }
 }
 
-/// Answer the peer's next request with `answer`; return the request.
 async fn answer(
     peer: &FlowConnection,
     answer: impl FnOnce(&proto::HandoffRequest) -> Envelope,
@@ -149,7 +145,6 @@ async fn answer(
     answer_after(peer, Duration::ZERO, answer).await
 }
 
-/// Answer the peer's next request with `answer`, `delay` after it arrives.
 async fn answer_after(
     peer: &FlowConnection,
     delay: Duration,
@@ -188,7 +183,6 @@ fn arrived(transfer_id: u64) -> proto::HandoffResult {
     }
 }
 
-/// The transfer's report, and how many writes started.
 async fn report(
     report: tokio::task::JoinHandle<SendReport>,
     started: &AtomicUsize,
@@ -444,7 +438,6 @@ async fn one_device_that_cannot_switch_keeps_every_device_here() {
     assert_eq!(parallel[1].0, devices[1].identity);
     assert_eq!(started.load(Ordering::SeqCst), 0);
 
-    // The mouse prepares; the keyboard's slot for the peer is empty.
     let split = prepare_all(&devices, |device| {
         let prepared = if device.identity == devices[0].identity {
             Ok(Some(switch()))
@@ -533,7 +526,7 @@ async fn a_claimed_device_goes_along_only_when_it_answers() {
 
 #[test]
 fn transfer_ids_are_distinct_and_never_zero() {
-    let ids: std::collections::HashSet<u64> = (0..1_000).map(|_| new_transfer_id()).collect();
+    let ids: std::collections::HashSet<u64> = (0..1_000).map(|_| new_transfer_id().get()).collect();
     assert_eq!(ids.len(), 1_000);
     assert!(!ids.contains(&0));
 }

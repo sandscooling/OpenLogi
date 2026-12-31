@@ -18,15 +18,12 @@ use super::settings::GestureOwner;
 use super::{Config, identity};
 #[cfg(feature = "fs")]
 use crate::binding::{
-    Action, Binding, ButtonId, GestureDirection, default_binding, default_binding_for,
-    default_gesture_binding,
+    Action, Binding, ButtonId, default_binding, default_binding_for, default_gesture_map,
 };
 use crate::device_order::PhysicalDeviceKey;
 
 impl Config {
-    /// The single button the pre-v4 owner-locked runtime would have dispatched
-    /// gestures from, inferred from the binding shapes — the owner-lock-era
-    /// resolution rule, retained solely for
+    /// The owner-lock-era resolution rule, retained solely for
     /// [`Self::migrate_owner_locked_gestures`]. `None` means gestures were off.
     #[cfg(feature = "fs")]
     fn infer_gesture_owner(bindings: &BTreeMap<ButtonId, Binding>) -> Option<ButtonId> {
@@ -98,15 +95,7 @@ impl Config {
             if let Some(owner) = owner
                 && owner.is_hidpp_gesture_source()
             {
-                let seeded = || {
-                    Binding::Gesture(
-                        GestureDirection::ALL
-                            .iter()
-                            .copied()
-                            .map(|d| (d, default_gesture_binding(d)))
-                            .collect(),
-                    )
-                };
+                let seeded = || Binding::Gesture(default_gesture_map());
                 match device.bindings.get_mut(&owner) {
                     // A stored non-gesture shape is replaced by the map v3
                     // actually dispatched.
@@ -153,8 +142,6 @@ impl Config {
     /// where this pass would otherwise not be lossless.
     pub fn migrate_transport_scoped_keys(&mut self) {
         // A v4 direct key is `direct:<vid>:<pid>:<identity-kind>:<identity>`.
-        // Splitting off the two leading id fields recovers the route to keep
-        // and the identity fragment that becomes the new key.
         let parse_rename = |key: &str| -> Option<(String, String)> {
             let rest = key.strip_prefix("direct:")?;
             let mut parts = rest.splitn(3, ':');
@@ -186,13 +173,8 @@ impl Config {
                 continue;
             };
             device.links.entry(route.clone()).or_default();
-            // One device reached on two direct routes — an MX Master 3S over
-            // USB and over Bluetooth-direct — has two v4 entries that rename
-            // to the same identity key. Inserting would drop whichever lost
-            // the `BTreeMap` ordering, bindings and all; folding is what
-            // makes this phase lossless, and it is the same merge adoption
-            // performs at runtime, so the second entry's disagreements land
-            // as overrides on the route they were set for.
+            // Inserting would drop whichever entry lost the `BTreeMap` ordering, bindings
+            // and all.
             match self.devices.get_mut(new) {
                 Some(existing) => identity::fold(existing, device, route),
                 None => {
@@ -235,7 +217,12 @@ impl Config {
         let is_old_default = |binding: Option<&Binding>, old: &Action| match binding {
             None => true,
             Some(Binding::Single(action)) => action == old,
-            Some(Binding::Gesture(_) | Binding::LongPress(_) | Binding::WheelHold(_)) => false,
+            Some(
+                Binding::Gesture(_)
+                | Binding::LongPress(_)
+                | Binding::WheelHold(_)
+                | Binding::DragHold(_),
+            ) => false,
         };
 
         for device in self.devices.values_mut() {
@@ -256,9 +243,8 @@ impl Config {
                     .get(&ButtonId::ThumbwheelScrollDown)
                     .map_or(global_down_is_old, |action| action == &old_down);
                 if overrides_direction && effective_up_is_old && effective_down_is_old {
-                    // Write the complete pair. This also handles a profile that
-                    // reached the old defaults by overriding one half of a
-                    // custom global pair and inheriting the other half.
+                    // The complete pair also handles a profile that reached the old defaults by
+                    // overriding one half of a custom global pair and inheriting the other half.
                     overlay.insert(ButtonId::ThumbwheelScrollUp, new_up.clone());
                     overlay.insert(ButtonId::ThumbwheelScrollDown, new_down.clone());
                 }

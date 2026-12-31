@@ -1,7 +1,3 @@
-//! The Easy-Switch slots of a keyboard and of a linked device, read through
-//! `HostsInfo` (`0x1815`), and the slot that a linked device takes when the
-//! keyboard moves.
-//!
 //! The table is advisory. A device without `HostsInfo`, or one whose table
 //! cannot be read, has no table, and the session then keeps the slot numbers
 //! as they are.
@@ -12,7 +8,7 @@ use hidpp::{
     device::Device,
     feature::{
         CreatableFeature,
-        hosts_info::{HostIndex, HostSlotStatus, HostsInfoFeature},
+        hosts_info::{HostIndex, HostsInfoFeature},
     },
     protocol::v20::{self, Hidpp20Error},
 };
@@ -20,41 +16,37 @@ use tokio::time::timeout;
 use tracing::debug;
 
 use super::{HIDPP_OPERATION_TIMEOUT, timed_hidpp};
-use crate::write::read_host_friendly_name;
+use crate::write::{host_slot_is_paired, read_host_friendly_name};
 
-/// What `HostsInfo` reports for one Easy-Switch slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct HostSlot {
-    /// The slot reports the `Empty` status and stores no name.
-    ///
-    /// Some devices report `Empty` for every slot, also for paired slots that
-    /// store a real name (an MX Vertical, #1709). A stored name is therefore
-    /// evidence of a pairing, as in [`super::host_slot_is_empty`].
-    pub(super) empty: bool,
-    /// The host name that the slot stores, if any.
-    pub(super) name: Option<String>,
+enum HostSlot {
+    Empty,
+    /// A paired slot may have no friendly name.
+    Paired(Option<String>),
 }
 
-/// The slots of one device, indexed by zero-based host.
+/// Indexed by zero-based host.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct HostTable(pub(super) Vec<HostSlot>);
+pub(super) struct HostTable(Vec<HostSlot>);
 
 impl HostTable {
-    /// Whether the device reports `host` as an empty slot.
     pub(super) fn is_empty_slot(&self, host: u8) -> bool {
-        self.slot(host).is_some_and(|slot| slot.empty)
+        matches!(self.slot(host), Some(HostSlot::Empty))
     }
 
-    /// The name that the device stores for `host`.
     pub(super) fn name(&self, host: u8) -> Option<&str> {
-        self.slot(host).and_then(|slot| slot.name.as_deref())
+        match self.slot(host) {
+            Some(HostSlot::Paired(name)) => name.as_deref(),
+            Some(HostSlot::Empty) | None => None,
+        }
     }
 
-    /// The slots, other than empty ones, that store `name`.
     fn hosts_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = u8> + 'a {
         (0..=u8::MAX)
             .zip(&self.0)
-            .filter(move |(_, slot)| !slot.empty && slot.name.as_deref() == Some(name))
+            .filter(
+                move |(_, slot)| matches!(slot, HostSlot::Paired(Some(stored)) if stored == name),
+            )
             .map(|(host, _)| host)
     }
 
@@ -63,13 +55,9 @@ impl HostTable {
     }
 }
 
-/// `setHostFriendlyName`, the `HostsInfo` function that renames a slot.
 const SET_HOST_FRIENDLY_NAME: u8 = 4;
 
-/// The `HostsInfo` feature of `device` and its index. Returns `None` when the
-/// device has no `HostsInfo`, or when the lookup fails or takes longer than
-/// one operation budget.
-async fn locate_hosts_info(device: &mut Device) -> Option<(u8, Arc<HostsInfoFeature>)> {
+pub(super) async fn locate_hosts_info(device: &mut Device) -> Option<(u8, Arc<HostsInfoFeature>)> {
     match timed_hidpp(
         "locating hosts-info feature",
         device.root().get_feature(HostsInfoFeature::ID),
@@ -88,9 +76,6 @@ async fn locate_hosts_info(device: &mut Device) -> Option<(u8, Arc<HostsInfoFeat
     }
 }
 
-/// Read the slot table of `device`. Returns `None` when the device has no
-/// `HostsInfo`, or when a read fails or takes longer than one operation
-/// budget.
 pub(super) async fn read_host_table(device: &mut Device) -> Option<HostTable> {
     let (_, feature) = locate_hosts_info(device).await?;
     read_table(&feature).await
@@ -110,8 +95,6 @@ async fn read_table(feature: &HostsInfoFeature) -> Option<HostTable> {
     }
 }
 
-/// The slot table of the keyboard while a session watches it.
-///
 /// A rename through this agent changes a name that the table holds. The
 /// session therefore reads the table again after each rename, while the
 /// keyboard is still on this host.
@@ -122,7 +105,6 @@ pub(super) struct KeyboardHosts {
 }
 
 impl KeyboardHosts {
-    /// Locate `HostsInfo` on the keyboard. The table is not read yet.
     pub(super) async fn locate(device: &mut Device) -> Self {
         Self {
             feature: locate_hosts_info(device).await,
@@ -130,18 +112,16 @@ impl KeyboardHosts {
         }
     }
 
-    /// The `HostsInfo` index, when the keyboard has the feature.
     pub(super) fn feature_index(&self) -> Option<u8> {
         self.feature.as_ref().map(|(index, _)| *index)
     }
 
-    /// The table from the last read.
     pub(super) fn table(&self) -> Option<&HostTable> {
         self.table.as_ref()
     }
 
-    /// Read the table again. A failed read leaves no table, so that a
-    /// departure keeps the slot numbers and does not use an old name.
+    /// A failed read leaves no table, so that a departure keeps the slot
+    /// numbers and does not use an old name.
     pub(super) async fn read(&mut self) {
         self.table = match &self.feature {
             Some((_, feature)) => read_table(feature).await,
@@ -149,12 +129,10 @@ impl KeyboardHosts {
         };
     }
 
-    /// Drop the table without a read, when the keyboard must not be read.
     pub(super) fn forget(&mut self) {
         self.table = None;
     }
 
-    /// Hosts with `table` already read, and no `HostsInfo` to read it again.
     #[cfg(test)]
     pub(super) fn with_table(table: HostTable) -> Self {
         Self {
@@ -164,10 +142,7 @@ impl KeyboardHosts {
     }
 }
 
-/// Whether `message` is a `setHostFriendlyName` report of the `HostsInfo`
-/// feature at `feature_index` of the device at `device_index`: the reply to a
-/// rename of one of its slots. An error reply uses feature index `0xff` and
-/// does not match.
+/// An error reply uses feature index `0xff` and does not match.
 pub(super) fn renames_host(message: &v20::Message, device_index: u8, feature_index: u8) -> bool {
     let header = message.header();
     header.device_index == device_index
@@ -185,28 +160,21 @@ async fn read_slots(feature: &HostsInfoFeature) -> Result<HostTable, Hidpp20Erro
         } else {
             None
         };
-        slots.push(HostSlot {
-            empty: slot.status == HostSlotStatus::Empty && slot.name_len == 0,
-            name,
+        slots.push(if host_slot_is_paired(slot) {
+            HostSlot::Paired(name)
+        } else {
+            HostSlot::Empty
         });
     }
     Ok(HostTable(slots))
 }
 
-/// The slot that a linked device takes when the keyboard moves to `host`.
-///
 /// Logi Options+ 2.8 moves a linked device to its paired slot whose
 /// `HostsInfo` name equals the name that the keyboard stores for `host`, and
 /// does not move it when no slot matches (reverse-engineered,
 /// `feature_1815_hosts_infos::on_device_host_changed`). OpenLogi uses the
 /// name only when the name is unambiguous, and keeps the slot number
-/// otherwise, as it did before it read names:
-///
-/// - The keyboard stores no name for `host`, the name is on more than one
-///   keyboard slot, or a table is missing: `host`.
-/// - The linked device's slot `host` stores the name: `host`.
-/// - Exactly one other slot of the linked device stores the name: that slot.
-/// - No slot or more than one slot stores the name: `host`.
+/// otherwise, as it did before it read names.
 pub(super) fn follower_host(
     keyboard: Option<&HostTable>,
     follower: Option<&HostTable>,
@@ -236,9 +204,9 @@ mod tests {
         HostTable(
             slots
                 .iter()
-                .map(|name| HostSlot {
-                    empty: name.is_none(),
-                    name: name.map(str::to_owned),
+                .map(|name| match name {
+                    Some(name) => HostSlot::Paired(Some((*name).to_owned())),
+                    None => HostSlot::Empty,
                 })
                 .collect(),
         )
@@ -294,20 +262,15 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_slot_never_matches_a_name() {
-        let keyboard = table(&[Some("Desk"), None, None]);
-        let mut follower = table(&[None, Some("Desk"), None]);
-        follower.0[1].empty = true;
-        assert_eq!(follower_host(Some(&keyboard), Some(&follower), 0), 0);
-    }
-
-    #[test]
     fn only_an_explicitly_empty_slot_is_empty() {
-        let keyboard = table(&[Some("Desk"), None]);
+        let mut keyboard = table(&[Some("Desk"), None]);
+        keyboard.0.push(HostSlot::Paired(None));
         assert!(!keyboard.is_empty_slot(0));
         assert!(keyboard.is_empty_slot(1));
+        assert!(!keyboard.is_empty_slot(2));
+        assert_eq!(keyboard.name(2), None);
         assert!(
-            !keyboard.is_empty_slot(2),
+            !keyboard.is_empty_slot(3),
             "a slot outside the table is not known to be empty"
         );
     }

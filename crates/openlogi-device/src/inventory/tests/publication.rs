@@ -90,8 +90,8 @@ fn quiescent(channel: &Arc<()>) -> bool {
     Arc::strong_count(channel) == 1
 }
 
-/// Node 1's share of one `prepare_nodes` pass, in its order, with node 1
-/// listed or not. Returns whether the pass would open the node.
+/// In the order of `prepare_nodes`. Returns whether the pass would open the
+/// node.
 fn channel_pass(cache: &mut NodeChannels, listed: bool) -> bool {
     cache.begin_pass();
     let seen = if listed {
@@ -105,7 +105,6 @@ fn channel_pass(cache: &mut NodeChannels, listed: bool) -> bool {
     opens
 }
 
-/// Node 1's channel fails and drains while the OS keeps listing the node.
 fn evict_and_drain(cache: &mut NodeChannels) {
     cache.open(1, Arc::new(()), || false);
     assert!(cache.evict(&1), "a serving channel retires");
@@ -153,10 +152,6 @@ fn absent_channels_retire_and_quiescent_absent_retirement_is_reaped() {
     assert!(!cache.is_retiring(&1));
 }
 
-/// Every way a node reaches its next open, against whether the ledger still
-/// replays it online: only a failed channel that drained while the OS kept
-/// listing its node, and is still replayed online, comes back as the
-/// replacement no snapshot showed — and reports it for that one pass.
 #[test]
 fn only_a_drained_failed_channel_still_replayed_online_reopens_as_a_replacement() {
     let histories: [(&str, History, bool); 5] = [
@@ -214,8 +209,8 @@ fn only_a_drained_failed_channel_still_replayed_online_reopens_as_a_replacement(
     }
 }
 
-/// A replacement whose own pass publishes nothing for the node surfaces it
-/// offline, so the agent observes the return; the channel keeps serving.
+/// The replacement's own pass publishes nothing for the node, so the agent
+/// observes the return.
 #[test]
 fn a_replacement_surfaced_offline_is_an_ordinary_reconnect() {
     let mut cache = NodeChannels::default();
@@ -266,16 +261,20 @@ fn retiring_node_inventory_expires_after_the_existing_ledger_grace() {
     );
 }
 
-/// A node the backend cannot open is a *failure*, not a disconnect: the tick
-/// must report itself unhealthy so the one-shot retry runs its budget and the
-/// ledger keeps replaying that node's last-good snapshot.
+/// A node the backend cannot open is a *failure*, not a disconnect: the one-shot
+/// retry must run its budget and the ledger must keep replaying that node's
+/// last-good snapshot.
 #[tokio::test]
 async fn a_node_that_will_not_open_makes_the_tick_unhealthy() {
     let backend =
         ScriptedBackend::new(vec![(scripted_node_info("wont-open"), ScriptedOpen::Fails)]);
     let mut enumerator = Enumerator::with_backend(backend);
 
-    let (inventories, complete, healthy) = enumerator
+    let ScanPass {
+        inventories,
+        complete,
+        healthy,
+    } = enumerator
         .enumerate_reporting_completeness()
         .await
         .expect("enumeration itself must succeed — one node failing to open is not a fatal error");
@@ -291,9 +290,9 @@ async fn a_node_that_will_not_open_makes_the_tick_unhealthy() {
     assert!(!complete, "a failed open leaves the tick incomplete");
 }
 
-/// A node that opens but does not speak HID++ is simply not ours. It must not
-/// be confused with a failed open: dragging the tick unhealthy for it would
-/// make every host with an unrelated HID device retry forever.
+/// A node that does not speak HID++ must not be confused with a failed open:
+/// dragging the tick unhealthy for it would make every host with an unrelated
+/// HID device retry forever.
 #[tokio::test]
 async fn a_non_hidpp_node_leaves_the_tick_healthy() {
     let backend = ScriptedBackend::new(vec![(
@@ -302,7 +301,11 @@ async fn a_non_hidpp_node_leaves_the_tick_healthy() {
     )]);
     let mut enumerator = Enumerator::with_backend(backend);
 
-    let (inventories, complete, healthy) = enumerator
+    let ScanPass {
+        inventories,
+        complete,
+        healthy,
+    } = enumerator
         .enumerate_reporting_completeness()
         .await
         .expect("enumeration must succeed");

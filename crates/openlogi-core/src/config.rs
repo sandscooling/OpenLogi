@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 mod button_map;
 mod device;
+mod drag_hold;
 #[cfg(feature = "fs")]
 mod edit;
 #[cfg(feature = "fs")]
@@ -56,7 +57,8 @@ pub use settings::LightSettings;
 pub use settings::{
     AppIcon, AppSettings, Appearance, AssetSourcePreference, CameraControls, CameraStreamMode,
     ChordSettings, ChordWindow, ClickLock, ClickLockHold, DeviceViewMode, GKeyOwner, GamingKeyMode,
-    GlideShape, Lighting, MomentumParams, MomentumScrolling, MouseProfileTarget, OnboardMemory,
+    GlideShape, Lighting, MicrophoneIndicatorAppearance, MicrophoneIndicatorPosition,
+    MomentumParams, MomentumScrolling, MouseProfileTarget, OnboardMemory,
     SMARTSHIFT_AUTO_DISENGAGE_DEFAULT, SMARTSHIFT_MIN_AUTO_DISENGAGE, ScrollResolution, SmartShift,
     ThumbwheelSensitivity, UiScale, VerticalScrollSensitivity, WheelMode, chords_supported,
     click_lock_supported,
@@ -66,6 +68,19 @@ use crate::app::AppAliases;
 use crate::binding::Action;
 #[cfg(all(test, feature = "fs"))]
 use crate::binding::{Binding, ButtonId, GestureDirection};
+
+pub(crate) const fn default_true() -> bool {
+    true
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if requires a fn(&T) -> bool signature"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// The schema version the current build produces. Bumped whenever the
 /// persisted shape or enum vocabulary changes; readers inspect this value
 /// before consuming the rest of the file. An added field needs the bump too: an
@@ -76,58 +91,45 @@ use crate::binding::{Binding, ButtonId, GestureDirection};
 /// `config/migrate.rs` holds the migrations. The note below covers the current
 /// version only; git history has the earlier ones.
 ///
-/// v13 adds the `[flow]` section for cross-machine device handoff. A file
-/// without it loads as disabled Flow. Upstream numbers this step v11, which
-/// here means click lock, and v12 means chords. A file an upstream v11 build
-/// wrote still loads, because its `[flow]` parses at every supported version.
-pub const SCHEMA_VERSION: u32 = 13;
+/// v15 adds `{ click = ..., drag = "TwoFingerSwipe" }` drag-hold button
+/// bindings. Upstream numbers this step v13. Here v11 is click lock, v12 is
+/// chords, v13 is the `[flow]` section (upstream's v11), and v14 is the Flow
+/// clipboard and microphone indicator settings (upstream's v12). A file an
+/// upstream build wrote still loads, because every field parses at every
+/// supported version.
+pub const SCHEMA_VERSION: u32 = 15;
 
 /// Top-level config document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// Schema version the file was written with. Compared against
-    /// [`SCHEMA_VERSION`] on load: supported older layouts migrate, while zero
-    /// and newer layouts are rejected rather than silently losing settings.
+    /// On load, supported older layouts migrate, while zero and newer layouts are
+    /// rejected rather than silently losing settings.
     pub schema_version: u32,
     /// Non-device-scoped preferences (autostart, tray, language, …).
     #[serde(default, skip_serializing_if = "AppSettings::is_default")]
     pub app_settings: AppSettings,
-    /// Physical config key of the active device, persisted so a
-    /// restart restores the last view rather than always landing on the
-    /// first paired device. `None` means "fall back to the first device".
+    /// Physical config key, persisted so a restart restores the last view rather
+    /// than always landing on the first paired device. `None` means "fall back to
+    /// the first device".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_device: Option<String>,
     /// Cross-machine Flow handoff configuration.
     #[serde(default, skip_serializing_if = "FlowConfig::is_default")]
     pub flow: FlowConfig,
-    /// When set (see [`Self::ephemeral`]), [`Self::save_atomic`] is a no-op:
-    /// this config never writes the on-disk file. Never true for a loaded or
-    /// default-constructed config.
-    #[serde(skip)]
-    // Read only by the `fs` half, which is where saving happens. The field
-    // stays in every build: `Config::ephemeral()` is public API, and a field
-    // that exists conditionally is a struct whose shape depends on a feature.
-    #[cfg_attr(
-        not(feature = "fs"),
-        expect(dead_code, reason = "only the `fs` half suppresses a save")
-    )]
-    ephemeral: bool,
-    /// Per-device state, normally keyed by the stable physical-device
-    /// identifier (e.g. `"receiver:abc123:slot:2"`). A serial-less camera's
-    /// custom name instead uses its OS capture id so same-model cameras remain
-    /// distinguishable.
+    /// Normally keyed by the device's own identity such as `"unit:6be9d300"` — or,
+    /// for a device that reports none, by the route it was reached on, such as
+    /// `"receiver:abc123:slot:2"`. A serial-less camera's custom name instead uses
+    /// its OS capture id so same-model cameras remain distinguishable.
     #[serde(default)]
     pub devices: BTreeMap<String, DeviceConfig>,
-    /// Keyboard remappings, independent of device. The function-key remapper
-    /// (M1) reads this; `#[serde(default)]` keeps older configs without a
+    /// Independent of device. `#[serde(default)]` keeps older configs without a
     /// `[keyboard]` section loading unchanged.
     #[serde(default)]
     pub keyboard: KeyboardConfig,
-    /// Application aliases: one name for an application across the
-    /// identifiers each platform reports, so a per-app profile keyed
-    /// `app:<alias>` applies on every platform the alias lists. Loading
-    /// rejects an `app:` profile key that names no alias here.
+    /// One name for an application across the identifiers each platform reports, so
+    /// a per-app profile keyed `app:<alias>` applies on every platform the alias
+    /// lists. Loading rejects an `app:` profile key that names no alias here.
     #[serde(default, skip_serializing_if = "AppAliases::is_empty")]
     pub apps: AppAliases,
 }
@@ -140,7 +142,6 @@ impl Default for Config {
             selected_device: None,
             flow: FlowConfig::default(),
             devices: BTreeMap::new(),
-            ephemeral: false,
             keyboard: KeyboardConfig::default(),
             apps: AppAliases::default(),
         }
@@ -148,22 +149,18 @@ impl Default for Config {
 }
 
 impl Config {
-    /// A config that never touches the on-disk file: [`Self::save_atomic`] is
-    /// a no-op. For tests that drive the state layer's persistence paths —
-    /// with a default config those would overwrite the developer's real
-    /// `config.toml` with test fixtures.
-    #[must_use]
-    pub fn ephemeral() -> Self {
-        Self {
-            ephemeral: true,
-            ..Self::default()
-        }
+    fn device_mut(&mut self, key: &str) -> &mut DeviceConfig {
+        self.devices.entry(key.to_owned()).or_default()
     }
 
-    /// Records (or, with `action = None`, clears) the F-key `trigger` binding
-    /// in the global `[keyboard]` map. Keyboard bindings are device-agnostic —
-    /// one map applies across all keyboards — so this mirrors [`Self::set_binding`]
-    /// minus the device key.
+    /// A default configuration for in-memory callers. Persistence belongs to
+    /// the caller's `ConfigFile`, not to this document.
+    #[must_use]
+    pub fn ephemeral() -> Self {
+        Self::default()
+    }
+
+    /// Keyboard bindings are device-agnostic: one map applies across all keyboards.
     pub fn set_keyboard_binding(&mut self, trigger: KeyTrigger, action: Option<Action>) {
         match action {
             Some(a) => {
@@ -187,8 +184,7 @@ impl Config {
         self.selected_device.as_deref()
     }
 
-    /// Update the active device. Pass `None` to clear the
-    /// selection (e.g. when the previously-selected device disappears).
+    /// Update the active device.
     pub fn set_selected_device(&mut self, key: Option<String>) {
         self.selected_device = key;
     }

@@ -1,5 +1,3 @@
-//! Deterministic fixture-manifest generation from already sanitized assets.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use openlogi_core::device::DeviceModelInfo;
@@ -23,8 +21,6 @@ pub struct FixtureCaseBinding {
 }
 
 impl FixtureManifest {
-    /// Generate an exact identity ledger and case relationships from sanitized assets.
-    ///
     /// The profile and cassette contents remain the source of truth: identity
     /// occurrences are re-extracted from those assets, rather than copied from
     /// capture audit output. Every cassette must have one binding to a device
@@ -105,7 +101,7 @@ fn build_profile_ledger(profile: &DeviceProfile) -> Result<Vec<IdentityLedgerEnt
     }
 
     for device in &profile.standalone {
-        let ordinal = classify_synthetic_profile_identity(
+        classify_synthetic_profile_identity(
             SyntheticIdentityKind::RawHidProfileIdentity,
             &device.address.identity,
         )
@@ -119,11 +115,6 @@ fn build_profile_ledger(profile: &DeviceProfile) -> Result<Vec<IdentityLedgerEnt
             device.unit_id,
             device.serial_number.as_deref(),
         )?;
-        let generated =
-            generate_synthetic_identity(SyntheticIdentityKind::RawHidProfileIdentity, ordinal);
-        if generated.as_profile_str() != Some(device.address.identity.as_str()) {
-            return invalid("raw-HID identity is not canonical");
-        }
         device_number = device_number.saturating_add(1);
         ledger.push(IdentityLedgerEntry {
             principal: FixturePrincipal::Device {

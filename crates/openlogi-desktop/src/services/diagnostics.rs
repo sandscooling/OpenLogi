@@ -18,8 +18,7 @@ use crate::state::{AppState, DpiLoad};
 pub fn collect(cx: &App) -> DiagnosticsReport {
     let resolver = AssetResolver::new();
     let assets = asset_info(&resolver);
-    let state = AppState::try_global(cx);
-    let state = state.as_ref().map(|state| state.read(cx));
+    let state = AppState::try_read(cx);
     let app = app_info(
         state,
         crate::platform::updater::channel_in_use(cx),
@@ -63,7 +62,7 @@ fn app_info(
         inventory: status.map(|s| inventory_state(s.inventory)),
         os: std::env::consts::OS.to_string(),
         os_version: crate::platform::os::os_version(),
-        arch: arch_label().to_string(),
+        arch: crate::platform::updater::release_arch().to_string(),
         system_locale: sys_locale::get_locale(),
         ui_language: state.and_then(AppState::language).map(str::to_string),
         accessibility_granted: status.map(|s| s.accessibility_granted),
@@ -149,7 +148,7 @@ fn collect_devices(state: &AppState) -> Vec<DeviceDiag> {
                 dpi: dpi_summary(state.dpi_load_for(&record.device_key())),
                 // Diagnostics are model-level by contract. The runtime config
                 // key may contain a receiver UID or raw-device serial.
-                config_key: record.model_key.clone(),
+                model_key: record.model_key.clone(),
                 wpid: record.wpid,
                 model_ids: model.map(|m| m.model_ids),
                 extended_model_id: model.map(|m| m.extended_model_id),
@@ -180,7 +179,7 @@ fn dpi_summary(load: DpiLoad) -> Option<String> {
     }
 }
 
-/// Replace the home-directory prefix of `path` with `~` so the report doesn't leak the username.
+/// The report must not leak the username.
 fn redact_home(path: &Path) -> String {
     let shown = path.display().to_string();
     if let Some(home) = std::env::var_os("HOME") {
@@ -190,13 +189,6 @@ fn redact_home(path: &Path) -> String {
         }
     }
     shown
-}
-
-fn arch_label() -> &'static str {
-    match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        other => other,
-    }
 }
 
 #[cfg(test)]
@@ -210,8 +202,8 @@ mod collect_devices_tests {
     use crate::services::assets::AssetResolver;
     use crate::state::{AppState, Sources};
 
-    /// A receiver with one online device whose model ids are all zero, so its
-    /// model key is `00000`, the same as every other such device.
+    /// All-zero model ids make its model key `00000`, the same as every other such
+    /// device.
     fn zero_model_id_inventory(
         receiver_product_id: u16,
         receiver_uid: &str,
@@ -248,9 +240,8 @@ mod collect_devices_tests {
         }
     }
 
-    /// #2312: a K750 on a Unifying receiver and a G602 on a Nano receiver
-    /// both report all-zero model ids. Each row names its own device, in
-    /// either inventory order.
+    /// #2312: a K750 on a Unifying receiver and a G602 on a Nano receiver both
+    /// report all-zero model ids.
     #[test]
     fn each_row_names_its_own_device_when_model_ids_collide() {
         let k750 = zero_model_id_inventory(

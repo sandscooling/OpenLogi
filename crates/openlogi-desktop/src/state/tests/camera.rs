@@ -1,6 +1,3 @@
-//! Camera settings: the legacy-key migration, the preview's stream mode, and
-//! camera-triggered automation.
-
 use super::*;
 
 fn camera_controls(brightness: i32) -> openlogi_core::config::CameraControls {
@@ -13,6 +10,59 @@ fn camera_controls(brightness: i32) -> openlogi_core::config::CameraControls {
 fn camera_state(config: Config) -> AppState {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     AppState::new(Sources::in_memory(config, &AssetResolver::new(), tx))
+}
+
+#[test]
+fn a_camera_batch_persists_together_and_preserves_unmentioned_controls() {
+    use openlogi_camera::{AutoToggle, CameraControl};
+    use openlogi_core::config::ConfigFile;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(openlogi_core::paths::CONFIG_FILE);
+    let (config, file) = ConfigFile::load_from_path(&path).unwrap();
+    let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = AppState::new(Sources {
+        persistence: ConfigPersistence::UserFile(file),
+        ..Sources::in_memory(config, &AssetResolver::new(), commands)
+    });
+    let _ = state.commit_camera_settings(STREAM_KEY, &[], &[]);
+    assert!(!path.exists(), "an empty batch must not create a file");
+    let _ = state.commit_camera_control(STREAM_KEY, CameraControl::Brightness, 42);
+    let autos = [(AutoToggle::Focus, true)];
+    let values = [
+        (CameraControl::Contrast, 7),
+        (CameraControl::Saturation, 19),
+    ];
+    assert_eq!(
+        state.commit_camera_settings(STREAM_KEY, &autos, &values),
+        [StateEvent::CameraChanged]
+    );
+    let saved = Config::load_from_path(&path).unwrap();
+    assert_eq!(
+        saved.camera_controls(STREAM_KEY).unwrap().0,
+        std::collections::BTreeMap::from([
+            (CameraControl::Brightness.name().into(), 42),
+            (AutoToggle::Focus.name().into(), 1),
+            (CameraControl::Contrast.name().into(), 7),
+            (CameraControl::Saturation.name().into(), 19),
+        ])
+    );
+
+    std::fs::write(&path, "# another writer\n").unwrap();
+    let _ = state.commit_camera_settings(
+        STREAM_KEY,
+        &[(AutoToggle::Focus, false)],
+        &[(CameraControl::Contrast, 99)],
+    );
+    assert_eq!(state.camera_auto(STREAM_KEY, AutoToggle::Focus), Some(true));
+    assert_eq!(
+        state.camera_control(STREAM_KEY, CameraControl::Contrast),
+        Some(7)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# another writer\n"
+    );
 }
 
 #[test]
@@ -83,7 +133,6 @@ fn a_chosen_stream_mode_is_saved_and_announced() {
 
     assert_eq!(events, [StateEvent::CameraChanged]);
     assert_eq!(state.camera_stream_mode(STREAM_KEY), Some(mode));
-    // Another camera's choice is its own.
     assert_eq!(state.camera_stream_mode("camera:046d:085e"), None);
 }
 

@@ -4,8 +4,6 @@
 
 use std::sync::Arc;
 
-use hidpp::channel::{ChannelError, HidppChannel};
-use hidpp::device::Device;
 use hidpp::feature::rgb_effects::{
     CLUSTER_EFFECT_PARAM_COUNT, EventsNotificationFlags, PowerModeTarget, RgbEffectsFeature,
     RgbPersistence, SwControlFlags,
@@ -17,6 +15,7 @@ use tracing::{debug, warn};
 use super::{
     FRAME_GAP, HidppOperation, WriteError, WriteScope, classify_hidpp_error, open_feature,
 };
+use crate::SharedChannel;
 use crate::write::unit_id::unit_id;
 
 const FEATURE: u16 = 0x8071;
@@ -26,15 +25,13 @@ const STATIC_RGB: u16 = 1;
 #[cfg(test)]
 mod tests;
 
-/// `0x8071` software control a lighting write left asserted, with the
-/// control and event flags the device reported before that claim.
-///
 /// A volatile effect shows only while software control is held, so a
 /// successful write keeps it. A long-lived host that leaves owes it back
 /// through [`release_rgb_control`](super::release_rgb_control): G HUB and
 /// Solaar both return LED control to the firmware on exit. Disconnects and
 /// crashes cannot send it; the firmware drops volatile state on power loss.
 ///
+/// The control and event flags are the ones the device reported before the claim.
 /// Every write also records the unit ID the device reported (`0x0003`), so a
 /// later write and the release can tell the claimed device from another one
 /// paired to the same receiver slot since.
@@ -46,19 +43,16 @@ pub struct RgbControlLease {
 }
 
 impl RgbControlLease {
-    /// Whether this lease, from a later write through the same connection,
-    /// continues `earlier`'s claim: both writes reached the same device. A
-    /// write to another device does not, even one that found control already
-    /// held, and its flags replace the recorded ones so that device is still
-    /// handed back.
+    /// For a lease from a later write through the same connection. A write to
+    /// another device does not continue `earlier`'s claim, even one that found
+    /// control already held, and its flags replace the recorded ones so that
+    /// device is still handed back.
     #[must_use]
     pub fn continues(&self, earlier: &Self) -> bool {
         self.device == earlier.device
     }
 }
 
-/// The `0x8071` effect engine and the Static effect each cluster offers,
-/// read before any mutation.
 pub(super) struct RgbEngine {
     feature: Arc<RgbEffectsFeature>,
     unit: Option<[u8; 4]>,
@@ -66,32 +60,24 @@ pub(super) struct RgbEngine {
     complete: bool,
 }
 
-/// Open `0x8071`, identify the device, and read every cluster's Static
-/// effect. `None` when the device has no RGB effect engine.
-///
 /// Every write reads the unit ID, including one that will find control
 /// already held: a device paired into the slot since the last write may be
 /// held by this session's earlier claim or by another host, and its lease
 /// must name it. The read is part of the read-only preflight, so a failure
 /// leaves nothing to roll back.
 pub(super) async fn probe(
-    channel: &Arc<HidppChannel>,
-    index: u8,
+    shared: &SharedChannel,
     scope: &WriteScope<impl Fn() -> bool, impl Fn() -> bool>,
 ) -> Result<Option<RgbEngine>, WriteError> {
     let opened = scope
         .read(async {
-            let mut device = device(channel, index).await?;
-            let feature = open_feature::<RgbEffectsFeature>(&mut device).await?;
+            let mut device = shared.open().await?;
+            let feature = crate::write::find_feature::<RgbEffectsFeature>(&mut device).await?;
             Ok((device, feature))
         })
-        .await;
-    let (mut device, feature) = match opened {
-        Ok(opened) => opened,
-        Err(WriteError::FeatureUnsupported {
-            feature_hex: FEATURE,
-        }) => return Ok(None),
-        Err(error) => return Err(error),
+        .await?;
+    let (mut device, Some(feature)) = opened else {
+        return Ok(None);
     };
     let unit = scope
         .read(unit_id(&mut device, HidppOperation::Lighting))
@@ -106,15 +92,14 @@ pub(super) async fn probe(
 }
 
 impl RgbEngine {
-    /// Whether every cluster offers a Static effect, so one claim colours the
-    /// whole device without a per-key frame.
+    /// When every cluster offers a Static effect, one claim colours the whole
+    /// device without a per-key frame.
     pub(super) fn is_complete(&self) -> bool {
         self.complete
     }
 
-    /// Colour every cluster with its Static effect. Callers check
-    /// [`Self::is_complete`] first: a partial engine cannot colour the device
-    /// by itself and must fall back before claiming.
+    /// Callers check [`Self::is_complete`] first: a partial engine cannot colour
+    /// the device by itself and must fall back before claiming.
     pub(super) async fn apply(
         &self,
         index: u8,
@@ -128,12 +113,11 @@ impl RgbEngine {
         .await
     }
 
-    /// Paint a `0x8081` frame under software control. Per-key paint is a
-    /// sub-mode of the Static effect: while the firmware owns a cluster, it
-    /// draws its own effect over host frames. Every cluster that offers Static
-    /// gets it as the base colour first. The first frame after a fresh claim
-    /// can land before the firmware leaves onboard mode, so it is replayed
-    /// once. Solaar's per-key setting follows the same order.
+    /// Per-key paint is a sub-mode of the Static effect: while the firmware owns
+    /// a cluster, it draws its own effect over host frames. Every cluster that
+    /// offers Static gets it as the base colour first. The first frame after a
+    /// fresh claim can land before the firmware leaves onboard mode, so it is
+    /// replayed once. Solaar's per-key setting follows the same order.
     pub(super) async fn apply_per_key(
         &self,
         index: u8,
@@ -153,9 +137,8 @@ impl RgbEngine {
         .await
     }
 
-    /// Run `body` under software control, with every cluster that offers
-    /// Static set to `base` first, for host frames that outlive one paint.
-    /// The returned lease is the caller's to hand back with [`release`].
+    /// For host frames that outlive one paint. The returned lease is the
+    /// caller's to hand back with [`release`].
     pub(super) async fn under_per_key_control(
         &self,
         index: u8,
@@ -195,9 +178,8 @@ impl RgbEngine {
         scope.check()
     }
 
-    /// Snapshot the control flags, claim every cluster, run `body`, and on any
-    /// failure restore the snapshot. `body` learns whether this claim took
-    /// control from the firmware rather than finding it already held.
+    /// `body` learns whether this claim took control from the firmware rather
+    /// than finding it already held.
     async fn under_control(
         &self,
         index: u8,
@@ -258,11 +240,10 @@ impl RgbEngine {
     }
 }
 
-/// Return the cluster control in `lease` to the firmware. Clears only
-/// [`SwControlFlags::ALL_CLUSTERS`] and keeps the other flags the device had
-/// before the claim. A lease taken while an earlier process still held
-/// control, such as an agent that never handed it back, therefore still
-/// releases it.
+/// Clears only [`SwControlFlags::ALL_CLUSTERS`] and keeps the other flags the
+/// device had before the claim. A lease taken while an earlier process still held
+/// control, such as an agent that never handed it back, therefore still releases
+/// it.
 ///
 /// The lease is released only to the device that still reports the unit ID
 /// it recorded. Another device on the route, such as one paired to the same
@@ -270,12 +251,12 @@ impl RgbEngine {
 /// [`WriteError::DeviceNotFound`]. A lease from a device without `0x0003`
 /// goes to a device that still has none.
 pub(super) async fn release(
-    channel: &Arc<HidppChannel>,
-    index: u8,
+    shared: &SharedChannel,
     lease: RgbControlLease,
     scope: &WriteScope<impl Fn() -> bool, impl Fn() -> bool>,
 ) -> Result<(), WriteError> {
-    let mut device = scope.read(device(channel, index)).await?;
+    let index = shared.device_index();
+    let mut device = scope.read(shared.open()).await?;
     if scope
         .read(unit_id(&mut device, HidppOperation::Lighting))
         .await?
@@ -303,14 +284,8 @@ pub(super) async fn release(
     Ok(())
 }
 
-async fn device(channel: &Arc<HidppChannel>, index: u8) -> Result<Device, WriteError> {
-    Device::new(Arc::clone(channel), index)
-        .await
-        .map_err(|_| WriteError::DeviceUnreachable { index })
-}
-
-/// Each cluster's Static effect `(cluster, effect index)`, and whether every
-/// cluster has one. A device that reports no clusters is never complete.
+/// `(cluster, effect index)` pairs, and whether every cluster has one. A device
+/// that reports no clusters is never complete.
 async fn discover(
     feature: &RgbEffectsFeature,
     scope: &WriteScope<impl Fn() -> bool, impl Fn() -> bool>,
@@ -348,10 +323,5 @@ async fn discover(
 }
 
 fn classify(error: Hidpp20Error) -> WriteError {
-    match error {
-        Hidpp20Error::Channel(ChannelError::Timeout) => WriteError::RequestTimedOut {
-            operation: HidppOperation::Lighting,
-        },
-        other => classify_hidpp_error(other, HidppOperation::Lighting, FEATURE),
-    }
+    classify_hidpp_error(error, HidppOperation::Lighting, FEATURE)
 }

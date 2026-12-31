@@ -5,7 +5,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use openlogi_core::binding::{
-    Action, Binding, ButtonId, ChordId, LONG_PRESS_THRESHOLD, LongPressBinding, WheelHoldBinding,
+    Action, Binding, ButtonId, ChordId, DragHoldBinding, HeldDrag, LONG_PRESS_THRESHOLD,
+    LongPressBinding, WheelHoldBinding,
 };
 
 use super::super::worker::{emit_canceled, emit_selected_due_presses, process_input};
@@ -139,6 +140,7 @@ enum Start {
     Silent,
     Long,
     Wheel,
+    Drag,
     Gesture,
     /// A plain solo whose window closed.
     Committed,
@@ -174,7 +176,7 @@ enum Edge {
 fn truth_table() -> Vec<(Start, Edge, Vec<Action>, Phase, bool)> {
     use Edge::{Early, Expire, Late, Partner, Release, Repeat, Stranger, Swipe};
     use Phase::{Closed, Consumed, Gone, Open};
-    use Start::{Committed, Gesture, Held, Long, Silent, Spent, Wheel};
+    use Start::{Committed, Drag, Gesture, Held, Long, Silent, Spent, Wheel};
 
     let chord = || vec![CHORD_ACTION];
     let solo = || vec![SOLO];
@@ -209,6 +211,13 @@ fn truth_table() -> Vec<(Start, Edge, Vec<Action>, Phase, bool)> {
         (Wheel, Release, solo(), Gone, false),
         (Wheel, Expire, none(), Closed, false),
         (Wheel, Early, none(), Open, false),
+        (Drag, Partner, chord(), Consumed, true),
+        (Drag, Late, none(), Closed, false),
+        (Drag, Stranger, other(), Closed, false),
+        (Drag, Repeat, none(), Open, false),
+        (Drag, Release, solo(), Gone, false),
+        (Drag, Expire, none(), Closed, false),
+        (Drag, Early, none(), Open, false),
         (Gesture, Partner, chord(), Consumed, true),
         (Gesture, Late, none(), Closed, false),
         (Gesture, Stranger, other(), Closed, false),
@@ -256,6 +265,10 @@ impl Row {
             Start::Wheel => Some(Binding::WheelHold(WheelHoldBinding::horizontal_scroll(
                 SOLO,
             ))),
+            Start::Drag => Some(Binding::DragHold(DragHoldBinding::new(
+                SOLO,
+                HeldDrag::TwoFingerSwipe,
+            ))),
             Start::Gesture => None,
         };
         let start = Instant::now();
@@ -278,7 +291,12 @@ impl Row {
             Start::Spent => {
                 row.partner(2, 10);
             }
-            Start::Held | Start::Silent | Start::Long | Start::Wheel | Start::Gesture => {}
+            Start::Held
+            | Start::Silent
+            | Start::Long
+            | Start::Wheel
+            | Start::Drag
+            | Start::Gesture => {}
         }
         row
     }
@@ -719,23 +737,28 @@ fn a_consumed_press_keeps_no_timer_and_owes_nothing() {
     assert_eq!(fired(&events), []);
 }
 
+/// A wheel hold that scrolled, or a drag hold that dragged, was already used.
 #[test]
-fn a_wheel_hold_that_scrolled_cannot_chord() {
-    let start = Instant::now();
-    let chords = table(WINDOW);
-    let wheel = Binding::WheelHold(WheelHoldBinding::horizontal_scroll(SOLO));
-    let mut state = ButtonState::default();
-    let back = press(1, ButtonId::Back, Some(&wheel), &chords, start);
-    let token = back.token.clone();
-    apply(&mut state, ButtonInput::Down(back));
-    apply(&mut state, ButtonInput::WheelWhilePressed { token });
+fn a_hold_already_used_cannot_chord() {
+    for hold in [
+        Binding::WheelHold(WheelHoldBinding::horizontal_scroll(SOLO)),
+        Binding::DragHold(DragHoldBinding::new(SOLO, HeldDrag::TwoFingerSwipe)),
+    ] {
+        let start = Instant::now();
+        let chords = table(WINDOW);
+        let mut state = ButtonState::default();
+        let back = press(1, ButtonId::Back, Some(&hold), &chords, start);
+        let token = back.token.clone();
+        apply(&mut state, ButtonInput::Down(back));
+        apply(&mut state, ButtonInput::HoldUsedWhilePressed { token });
 
-    let events = apply(
-        &mut state,
-        ButtonInput::Down(press(2, ButtonId::Forward, None, &chords, at(start, 5))),
-    );
-    assert_eq!(fired(&events), []);
-    assert_eq!(chord_press(&state), None);
+        let events = apply(
+            &mut state,
+            ButtonInput::Down(press(2, ButtonId::Forward, None, &chords, at(start, 5))),
+        );
+        assert_eq!(fired(&events), [], "{hold:?}");
+        assert_eq!(chord_press(&state), None, "{hold:?}");
+    }
 }
 
 /// One queue and one state, driven through [`settle_due_presses`] as the

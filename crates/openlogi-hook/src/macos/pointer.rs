@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
-use objc2_app_kit::{NSEvent, NSRunningApplication, NSWindow, NSWorkspace};
+use objc2_app_kit::{NSEvent, NSWindow, NSWorkspace};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_graphics::{
@@ -14,7 +14,7 @@ use objc2_core_graphics::{
     CGWindowListOption, kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
 };
 
-use super::foreground::foreground_app_from_running_application;
+use super::foreground::application_for_process;
 use crate::{ForegroundApp, PointerContext, PointerTarget};
 
 type Dictionary = CFDictionary<CFString, CFType>;
@@ -39,8 +39,8 @@ fn number(info: &Dictionary, key: &CFString) -> Option<CFRetained<CFNumber>> {
 /// Dock and WindowManager draw Mission Control, App Exposé and Stage Manager.
 const SYSTEM_OVERLAY_OWNERS: [&str; 2] = ["com.apple.dock", "com.apple.WindowManager"];
 
-/// The previous lookup's window, keyed with its layer and owning PID so a
-/// recycled window number or layer change cannot inherit stale metadata.
+/// Keyed with its layer and owning PID so a recycled window number or layer
+/// change cannot inherit stale metadata.
 struct Resolved {
     window_id: u32,
     layer: i32,
@@ -82,15 +82,6 @@ fn owner_pid(info: &Dictionary) -> Option<i32> {
     // SAFETY: immutable Core Graphics string constant.
     let pid = number(info, unsafe { kCGWindowOwnerPID })?.as_i32()?;
     (pid > 0).then_some(pid)
-}
-
-fn owner_app(process_id: i32) -> Option<ForegroundApp> {
-    // This background worker has no AppKit run loop to drain temporaries.
-    // Reuse only the pure conversion; never publish a foreground Safari PID.
-    objc2::rc::autoreleasepool(|pool| {
-        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(process_id)?;
-        foreground_app_from_running_application(&app, pool)
-    })
 }
 
 /// AppKit's hit test skips click-through overlays that a `CGWindowList` scan
@@ -151,7 +142,7 @@ pub(crate) fn sample() -> Option<(PointerContext, u32)> {
     {
         return Some((last.context.clone(), window_id));
     }
-    let owner = process_id.and_then(owner_app);
+    let owner = process_id.and_then(application_for_process);
     let target = classify(layer, owner.as_ref(), process_id, reported_window_id)?;
     let app = match target {
         PointerTarget::Window { .. } => Some(owner?),

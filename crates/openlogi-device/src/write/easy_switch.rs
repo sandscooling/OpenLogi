@@ -16,15 +16,13 @@
 //! gates on — and only a paired slot, the only kind Options+ offers to
 //! rename. The name is read back afterwards.
 
-use std::sync::Arc;
+use std::time::Duration;
 
 use hidpp::{
-    channel::HidppChannel,
-    device::Device,
     feature::{
         CreatableFeature as _,
         hosts_info::{
-            HOST_NAME_CHUNK_LEN, HostBusType, HostIndex, HostOsType, HostSlotStatus,
+            HOST_NAME_CHUNK_LEN, HostBusType, HostIndex, HostInfo, HostOsType, HostSlotStatus,
             HostsInfoCapabilities, HostsInfoFeature,
         },
     },
@@ -33,13 +31,21 @@ use hidpp::{
 use tracing::debug;
 
 use crate::SharedChannel;
-use crate::backend::HidBackend;
-use crate::channel::route::DeviceRoute;
 use openlogi_core::hid::{EasySwitchHosts, EasySwitchSlot, HostConnection, HostOsInfo, HostOsKind};
 
-use super::{HidppOperation, WriteError, classify_hidpp_error, open_feature, with_route};
+use super::{HidppOperation, WriteError, classify_hidpp_error};
 
-/// The connection a slot's bus type names.
+/// Bounds a `HostsInfo` lookup that another operation makes on its way, which
+/// must not use up that operation's budget: the agent gives a whole
+/// `switch_host` or Fn-lock access 5 s, and Flow 1 s to prepare each device.
+pub(crate) const HOSTS_INFO_BUDGET: Duration = Duration::from_millis(500);
+
+/// An MX Vertical reports `Empty` even for paired slots (#1709). A stored
+/// name is independent evidence of pairing and overrides that status.
+pub(crate) fn host_slot_is_paired(slot: HostInfo) -> bool {
+    slot.status != HostSlotStatus::Empty || slot.name_len != 0
+}
+
 fn connection(bus: HostBusType) -> HostConnection {
     match bus {
         HostBusType::Equad => HostConnection::Unifying,
@@ -50,7 +56,6 @@ fn connection(bus: HostBusType) -> HostConnection {
     }
 }
 
-/// The OS an OS type names; `Unknown` records none.
 fn os_kind(os_type: HostOsType) -> Option<HostOsKind> {
     Some(match os_type {
         HostOsType::Windows => HostOsKind::Windows,
@@ -66,8 +71,6 @@ fn os_kind(os_type: HostOsType) -> Option<HostOsKind> {
     })
 }
 
-/// Whether `error` is the device declining a read it does not offer, as
-/// opposed to the read failing.
 fn is_declined(error: &Hidpp20Error) -> bool {
     matches!(
         error,
@@ -77,8 +80,6 @@ fn is_declined(error: &Hidpp20Error) -> bool {
     )
 }
 
-/// A friendly name from the device's bytes: up to the first zero byte, as
-/// UTF-8 with any invalid sequence replaced. No bytes is no name.
 fn decode_name(bytes: &[u8]) -> Option<String> {
     let end = bytes
         .iter()
@@ -87,8 +88,6 @@ fn decode_name(bytes: &[u8]) -> Option<String> {
     (end > 0).then(|| String::from_utf8_lossy(&bytes[..end]).into_owned())
 }
 
-/// The `name_len` bytes of `slot`'s friendly name, read 14 bytes at a time.
-///
 /// A reply that names another slot or offset, such as a late answer to an
 /// earlier request, fails the read instead of joining this name.
 pub(crate) async fn read_name(
@@ -114,7 +113,6 @@ pub(crate) async fn read_name(
     Ok(decode_name(&bytes))
 }
 
-/// The OS recorded for `slot`. A reply for another slot fails the read.
 async fn read_os(feature: &HostsInfoFeature, slot: u8) -> Result<Option<HostOsInfo>, Hidpp20Error> {
     match feature.get_host_os_version(HostIndex::Slot(slot)).await {
         Ok(version) if version.host_index != HostIndex::Slot(slot) => {
@@ -131,7 +129,6 @@ async fn read_os(feature: &HostsInfoFeature, slot: u8) -> Result<Option<HostOsIn
     }
 }
 
-/// Every slot of the device, failing as `operation`.
 async fn read_hosts(
     feature: &HostsInfoFeature,
     operation: HidppOperation,
@@ -144,7 +141,7 @@ async fn read_hosts(
             .get_host_info(HostIndex::Slot(index))
             .await
             .map_err(classify)?;
-        let paired = host.status == HostSlotStatus::Paired;
+        let paired = host_slot_is_paired(host);
         let (name, os) = if paired {
             (
                 read_name(feature, index, host.name_len)
@@ -174,7 +171,6 @@ async fn read_hosts(
     })
 }
 
-/// Write `name` into `slot`'s whole `name_max_len`-byte buffer, zero-padded.
 async fn write_name(
     feature: &HostsInfoFeature,
     slot: u8,
@@ -194,77 +190,24 @@ async fn write_name(
     Ok(())
 }
 
-async fn open_hosts(
-    channel: &Arc<HidppChannel>,
-    index: u8,
-) -> Result<Arc<HostsInfoFeature>, WriteError> {
-    let mut device = Device::new(Arc::clone(channel), index)
-        .await
-        .map_err(|_| WriteError::DeviceUnreachable { index })?;
-    open_feature::<HostsInfoFeature>(&mut device).await
-}
-
-/// Read the Easy-Switch slots of the device on `route`.
-pub async fn get_easy_switch_hosts(
-    backend: &dyn HidBackend,
-    route: &DeviceRoute,
-) -> Result<EasySwitchHosts, WriteError> {
-    let index = route.device_index();
-    with_route(backend, route, move |channel| async move {
-        get_easy_switch_hosts_on_channel(&channel, index).await
-    })
-    .await
-}
-
 /// Read the Easy-Switch slots on an already-open [`SharedChannel`].
 pub async fn get_easy_switch_hosts_on(
     shared: &SharedChannel,
 ) -> Result<EasySwitchHosts, WriteError> {
-    get_easy_switch_hosts_on_channel(shared.channel(), shared.device_index()).await
-}
-
-async fn get_easy_switch_hosts_on_channel(
-    channel: &Arc<HidppChannel>,
-    index: u8,
-) -> Result<EasySwitchHosts, WriteError> {
-    let feature = open_hosts(channel, index).await?;
+    let feature = shared.open_feature::<HostsInfoFeature>().await?;
     read_hosts(&feature, HidppOperation::ReadHosts).await
 }
 
-/// Name the computer on Easy-Switch `slot` of the device on `route` and
-/// return the slots the device reports afterwards. The checks of
-/// [`EasySwitchHosts::name_for`] run against a fresh read before anything is
-/// written; a name the device does not read back fails with
+/// The checks of [`EasySwitchHosts::name_for`] run against a fresh read before
+/// anything is written; a name the device does not read back fails with
 /// [`WriteError::HostNameNotApplied`].
-pub async fn rename_easy_switch_host(
-    backend: &dyn HidBackend,
-    route: &DeviceRoute,
-    slot: u8,
-    name: String,
-) -> Result<EasySwitchHosts, WriteError> {
-    let index = route.device_index();
-    with_route(backend, route, move |channel| async move {
-        rename_easy_switch_host_on_channel(&channel, index, slot, &name).await
-    })
-    .await
-}
-
-/// [`rename_easy_switch_host`] on an already-open [`SharedChannel`].
 pub async fn rename_easy_switch_host_on(
     shared: &SharedChannel,
     slot: u8,
     name: &str,
 ) -> Result<EasySwitchHosts, WriteError> {
-    rename_easy_switch_host_on_channel(shared.channel(), shared.device_index(), slot, name).await
-}
-
-async fn rename_easy_switch_host_on_channel(
-    channel: &Arc<HidppChannel>,
-    index: u8,
-    slot: u8,
-    name: &str,
-) -> Result<EasySwitchHosts, WriteError> {
-    let feature = open_hosts(channel, index).await?;
+    let index = shared.device_index();
+    let feature = shared.open_feature::<HostsInfoFeature>().await?;
     let before = read_hosts(&feature, HidppOperation::RenameHost).await?;
     let name = before.name_for(slot, name)?;
     let Some(target) = before.slot(slot) else {

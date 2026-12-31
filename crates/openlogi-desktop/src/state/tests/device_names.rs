@@ -1,5 +1,3 @@
-//! Custom device names, including two serial-less cameras of one model.
-
 use super::*;
 use crate::services::assets::ResolvedAsset;
 
@@ -66,7 +64,12 @@ fn camera_record<'a>(state: &'a AppState, capture_id: &str) -> &'a DeviceRecord 
     state
         .devices()
         .iter()
-        .find(|record| record.capture_id.as_deref() == Some(capture_id))
+        .find(|record| {
+            record
+                .camera
+                .as_ref()
+                .is_some_and(|camera| camera.capture_id == capture_id)
+        })
         .expect("camera record")
 }
 
@@ -79,7 +82,9 @@ fn custom_device_name_updates_the_ui_and_can_restore_the_model_name() {
         .model_name
         .clone();
 
-    let _ = state.commit_device_custom_name(KNOWN_MOUSE_KEY, "  Office mouse  ");
+    let key = state.current_record().unwrap().settings_key().unwrap();
+    let record_key = state.current_record().unwrap().record_identity();
+    let _ = state.commit_device_custom_name(&record_key, &key, "  Office mouse  ");
 
     assert_eq!(
         state
@@ -92,7 +97,7 @@ fn custom_device_name_updates_the_ui_and_can_restore_the_model_name() {
         Some("Office mouse")
     );
 
-    let _ = state.commit_device_custom_name(KNOWN_MOUSE_KEY, "   ");
+    let _ = state.commit_device_custom_name(&record_key, &key, "   ");
 
     assert_eq!(
         state
@@ -106,9 +111,10 @@ fn custom_device_name_updates_the_ui_and_can_restore_the_model_name() {
 #[test]
 fn same_model_serial_less_cameras_keep_independent_names() {
     let mut state = state_with_same_model_cameras(Config::ephemeral());
-    let second_key = camera_record(&state, CAMERA_B_ID).record_key();
+    let second_key = camera_record(&state, CAMERA_B_ID).settings_key().unwrap();
+    let record_key = camera_record(&state, CAMERA_B_ID).record_identity();
 
-    let _ = state.commit_device_custom_name(&second_key, "Desk camera");
+    let _ = state.commit_device_custom_name(&record_key, &second_key, "Desk camera");
 
     assert_eq!(
         camera_record(&state, CAMERA_A_ID).display_name,
@@ -188,7 +194,6 @@ fn persist_identities_keeps_persisted_product_name_without_resolved_asset() {
         Capabilities::presumed_from_kind(DeviceKind::Mouse)
     );
 
-    // Once the asset resolves, persisting updates the stored product name.
     records[0].asset = Some(ResolvedAsset {
         depot: "mx_vertical".to_string(),
         display_name: "MX Vertical Ergonomic".to_string(),

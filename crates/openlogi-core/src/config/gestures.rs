@@ -1,6 +1,3 @@
-//! Gesture mode: which buttons of a device dispatch a direction map, and the
-//! edits that take a button into and out of that mode.
-//!
 //! The mode is a per-button fact read from the binding shape, never a separate
 //! flag. Leaving it stashes the button's map in
 //! [`DeviceConfig::disabled_gestures`](super::DeviceConfig::disabled_gestures),
@@ -9,19 +6,14 @@
 use super::Config;
 use crate::binding::{
     Action, Binding, ButtonId, GestureDirection, default_binding, default_binding_for,
-    default_gesture_binding,
 };
 
 impl Config {
-    /// Records `action` for one `direction` of `button`'s gesture binding,
-    /// creating the device entry if needed.
-    ///
     /// A button with no binding yet is seeded from its canonical
     /// [`default_binding_for`] — for [`ButtonId::GestureButton`] that is the full
     /// default direction map (including a [`GestureDirection::Click`]), so the
     /// merged map never persists a gesture binding whose click projection is a
-    /// no-op. A prior [`Binding::Single`] is upgraded to [`Binding::Gesture`],
-    /// preserving its action as the `Click` entry.
+    /// no-op.
     pub fn set_gesture_direction(
         &mut self,
         device_key: &str,
@@ -34,18 +26,11 @@ impl Config {
         }
     }
 
-    /// Ensure `button` on `device_key` is a [`Binding::Gesture`], creating the
-    /// device + a default binding if needed and upgrading a [`Binding::Single`]
-    /// in place (its action kept as the [`GestureDirection::Click`]). Returns the
-    /// entry so the caller can finish it — seed every direction
-    /// ([`Binding::fill_gesture_defaults`]) or set just one. Shared by
-    /// [`Self::set_gesture_mode`] and [`Self::set_gesture_direction`] so the two
-    /// promote a button into gesture mode identically.
+    /// Shared by [`Self::set_gesture_mode`] and [`Self::set_gesture_direction`] so
+    /// the two promote a button into gesture mode identically.
     fn ensure_gesture_binding(&mut self, device_key: &str, button: ButtonId) -> &mut Binding {
         let entry = self
-            .devices
-            .entry(device_key.to_string())
-            .or_default()
+            .device_mut(device_key)
             .bindings
             .entry(button)
             .or_insert_with(|| default_binding_for(button));
@@ -53,15 +38,12 @@ impl Config {
         entry
     }
 
-    /// Whether `button` on `device_key` is in gesture mode — a per-button fact
-    /// read straight from the binding shape: a stored [`Binding::Gesture`], or
-    /// no stored binding on a button whose canonical default
-    /// ([`default_binding_for`]) is gesture-shaped (the dedicated HID++ gesture
-    /// button starts in gesture mode).
+    /// A button with no stored binding answers by its canonical default
+    /// ([`default_binding_for`]): the dedicated HID++ gesture button starts in
+    /// gesture mode.
     ///
-    /// Gesture mode is not exclusive: any number of buttons may gesture at
-    /// once, each with its own direction map. This replaces the former
-    /// one-gesture-button-per-device owner lock — see [`Self::set_gesture_mode`].
+    /// Gesture mode is not exclusive: any number of buttons may gesture at once,
+    /// each with its own direction map.
     #[must_use]
     pub fn is_gesture_mode(&self, device_key: &str, button: ButtonId) -> bool {
         self.devices
@@ -73,40 +55,18 @@ impl Config {
             )
     }
 
-    /// Every button of `device_key` currently in gesture mode, in [`ButtonId`]
-    /// declaration order. Purely config-derived: callers cross it with the
-    /// device's actual controls (a model without the dedicated gesture button
-    /// simply never captures it).
-    #[must_use]
-    pub fn gesture_mode_buttons(&self, device_key: &str) -> Vec<ButtonId> {
-        ButtonId::ALL
-            .iter()
-            .copied()
-            .filter(|b| self.is_gesture_mode(device_key, *b))
-            .collect()
-    }
-
-    /// Turn gesture mode on or off for one button, independently of every
-    /// other button.
+    /// Turning it off stashes the live map in [`DeviceConfig::disabled_gestures`],
+    /// so an off/on round trip hands back the user's customized arms exactly.
     ///
-    /// On: restore the button's stashed map when one exists (see
-    /// [`DeviceConfig::disabled_gestures`]) — an off/on round trip hands back
-    /// the user's customized arms exactly. Otherwise promote the stored
-    /// binding in place ([`Binding::upgrade_to_gesture`] keeps a prior single
-    /// action as the [`GestureDirection::Click`] entry) and seed unbound
-    /// directions from [`default_gesture_binding`].
-    ///
-    /// Off: stash the live map, then demote to a [`Binding::Single`] of the
-    /// map's `Click` action, falling back to the button's canonical
-    /// [`default_binding`] when the map has no explicit `Click` — a demoted
-    /// button always keeps a meaningful press. A button gesturing only by
-    /// default (no stored binding) stashes its seeded default map and is
-    /// pinned off with an explicit `Single` at its canonical default.
+    /// A map with no explicit `Click` demotes to the button's canonical
+    /// [`default_binding`], so a demoted button always keeps a meaningful press. A
+    /// button gesturing only by default (no stored binding) is pinned off with an
+    /// explicit `Single` at its canonical default.
     ///
     /// [`DeviceConfig::disabled_gestures`]: super::DeviceConfig::disabled_gestures
     pub fn set_gesture_mode(&mut self, device_key: &str, button: ButtonId, enabled: bool) {
         if enabled {
-            let device = self.devices.entry(device_key.to_string()).or_default();
+            let device = self.device_mut(device_key);
             if let Some(map) = device.disabled_gestures.remove(&button) {
                 device.bindings.insert(button, Binding::Gesture(map));
             } else {
@@ -115,7 +75,7 @@ impl Config {
             }
             return;
         }
-        let device = self.devices.entry(device_key.to_string()).or_default();
+        let device = self.device_mut(device_key);
         match device.bindings.get_mut(&button) {
             Some(binding) => {
                 if let Binding::Gesture(map) = binding {
@@ -124,15 +84,8 @@ impl Config {
                 binding.demote_to_single(default_binding(button));
             }
             None => {
-                if default_binding_for(button).is_gesture() {
-                    device.disabled_gestures.insert(
-                        button,
-                        GestureDirection::ALL
-                            .iter()
-                            .copied()
-                            .map(|d| (d, default_gesture_binding(d)))
-                            .collect(),
-                    );
+                if let Binding::Gesture(map) = default_binding_for(button) {
+                    device.disabled_gestures.insert(button, map);
                     device
                         .bindings
                         .insert(button, Binding::Single(default_binding(button)));

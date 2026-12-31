@@ -7,7 +7,8 @@
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand};
 use openlogi_core::device::{LightState, StandaloneDevice};
-use openlogi_hid::{LightCommand, LitraModel, find_litra};
+use openlogi_device::write::litra_model_for_route;
+use openlogi_hid::LightCommand;
 
 #[derive(Debug, Subcommand)]
 pub enum LightCmd {
@@ -66,7 +67,7 @@ impl LightCmd {
     }
 }
 
-/// Standalone devices that are lights; other standalone families share the scan.
+/// Other standalone families share the scan.
 async fn standalone() -> Result<Vec<StandaloneDevice>> {
     let devices = openlogi_hid::enumerate_standalone()
         .await
@@ -120,15 +121,17 @@ async fn list() -> Result<()> {
 async fn status(query: Option<&str>) -> Result<()> {
     let devices = standalone().await?;
     let device = select(&devices, query)?;
-    let state = openlogi_hid::read_litra_state(&device.route(), litra_model(device)?)
+    let route = device.route();
+    let model = litra_model_for_route(&route).context("unsupported light route")?;
+    let state = openlogi_hid::read_litra_state(&route, model)
         .await
         .context("failed to read the light")?;
     print_state(device, state.as_ref());
     Ok(())
 }
 
-/// Print what the light reports, or that it is reached only through its raw
-/// report, which reads nothing back.
+/// `None` when the light is reached only through its raw report, which reads
+/// nothing back.
 fn print_state(device: &StandaloneDevice, state: Option<&LightState>) {
     match state {
         Some(state) => {
@@ -144,7 +147,6 @@ fn print_state(device: &StandaloneDevice, state: Option<&LightState>) {
     }
 }
 
-/// One line per control of `state`.
 fn describe_state(state: &LightState) -> Vec<String> {
     let mut lines = vec![format!("power: {}", if state.on { "on" } else { "off" })];
     if let (Some(range), Some(value)) = (state.capabilities.brightness, state.brightness) {
@@ -181,8 +183,6 @@ async fn set_brightness(args: BrightnessArgs) -> Result<()> {
     apply(device, command).await
 }
 
-/// The command for `--percent` or `--lumens`.
-///
 /// Lumens are not checked here: the driver checks them against the range the
 /// light reports over HID++, or the model's static range when only the raw
 /// report reaches it, and a light can report a wider range than the static one.
@@ -201,24 +201,10 @@ async fn set_temperature(args: TemperatureArgs) -> Result<()> {
     apply(device, LightCommand::TemperatureKelvin(args.kelvin)).await
 }
 
-fn litra_model(device: &StandaloneDevice) -> Result<LitraModel> {
-    find_litra(
-        device.address.vendor_id,
-        device.address.product_id,
-        device.address.usage_page,
-        device.address.usage_id,
-    )
-    .map(|descriptor| descriptor.model)
-    .ok_or_else(|| {
-        anyhow!(
-            "unsupported light product {:04x}",
-            device.address.product_id
-        )
-    })
-}
-
 async fn apply(device: &StandaloneDevice, command: LightCommand) -> Result<()> {
-    let state = openlogi_hid::apply_litra(&device.route(), litra_model(device)?, command)
+    let route = device.route();
+    let model = litra_model_for_route(&route).context("unsupported light route")?;
+    let state = openlogi_hid::apply_litra(&route, model, command)
         .await
         .context("failed to write the light command")?;
     print_state(device, state.as_ref());

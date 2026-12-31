@@ -18,16 +18,19 @@ use openlogi_core::binding::{Action, Binding, ButtonId, ChordId, LONG_PRESS_THRE
 use openlogi_hook::EventDevice;
 use tracing::warn;
 
-use super::ActionDispatchTarget;
+use super::{ActionDispatchTarget, SHUTDOWN_TIMEOUT, ShutdownRequest, stop_worker};
 
 /// OS-hook callbacks must fail open rather than block.
 const EVENT_QUEUE_CAPACITY: usize = 128;
-/// Bounds how long graceful process exit waits for terminal handlers.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// Process-unique identity of one HID++ hardware capture incarnation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct CaptureEpoch(u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct CaptureEpoch(u64);
+
+impl std::fmt::Display for CaptureEpoch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
 
 mod chord;
 mod worker;
@@ -38,24 +41,21 @@ use worker::run_worker;
 #[cfg(test)]
 use worker::{emit_canceled, emit_selected_due_presses, process_input, settle_due_presses};
 
-/// A capture epoch bound to the config namespace its actions currently use.
-/// The namespace can hot-swap while the epoch remains the task's stable input
-/// identity.
+/// The config namespace can hot-swap while the epoch remains the task's stable
+/// input identity.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct HidppSessionId {
     device_key: Arc<str>,
     epoch: CaptureEpoch,
 }
 
-/// Feeds [`HidppSessionId::new`] — one counter for the whole process.
 static NEXT_SESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 impl HidppSessionId {
-    /// Mint the identity for a fresh capture-session incarnation. The epoch
-    /// is allocated here rather than by the calling manager, so uniqueness
-    /// holds by construction: the gesture and keyboard managers both run a
-    /// session for an online bound keyboard, and manager-local counters would
-    /// deterministically collide on its first sessions.
+    /// The epoch is allocated here rather than by the calling manager, so
+    /// uniqueness holds by construction: the gesture and keyboard managers both
+    /// run a session for an online bound keyboard, and manager-local counters
+    /// would deterministically collide on its first sessions.
     pub(crate) fn new(device_key: &str) -> Self {
         Self {
             device_key: Arc::from(device_key),
@@ -63,8 +63,7 @@ impl HidppSessionId {
         }
     }
 
-    /// Test-only: an id with a chosen epoch, so stale-vs-current cases are
-    /// constructible regardless of minting order.
+    /// Makes stale-vs-current cases constructible regardless of minting order.
     #[cfg(test)]
     pub(crate) fn with_epoch(device_key: &str, epoch: u64) -> Self {
         Self {
@@ -77,24 +76,20 @@ impl HidppSessionId {
         &self.device_key
     }
 
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch.0
+    pub(crate) fn epoch(&self) -> CaptureEpoch {
+        self.epoch
     }
 
-    /// Whether two IDs name the same hardware capture incarnation even when
-    /// its hot-swappable config namespace has changed.
     pub(crate) fn same_epoch(&self, other: &Self) -> bool {
         self.epoch == other.epoch
     }
 
-    /// Move future dispatch from this hardware epoch to a different config
-    /// namespace. Managers cancel the old action lifecycle before calling it.
+    /// Managers cancel the old action lifecycle before calling this.
     pub(crate) fn rekey(&mut self, device_key: &str) {
         self.device_key = Arc::from(device_key);
     }
 }
 
-/// Capture source that owns one physical press.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ButtonSource {
     /// Linux has one callback thread per grabbed device; macOS and Windows
@@ -121,19 +116,16 @@ impl ButtonSource {
     }
 }
 
-/// Physical control carried through a press lifecycle.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PressControl {
-    /// A mouse or HID++ control represented in the shared binding schema.
     Button(ButtonId),
-    /// A function key represented by its platform-neutral macOS keycode.
+    /// Platform-neutral macOS keycode.
     Key(u16),
     /// Two buttons pressed together. No device reports this: the runtime owns
     /// its lifecycle, for as long as both member presses last.
     Chord(ChordId),
 }
 
-/// Correlation key shared by consecutive edges from one physical control.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PressKey {
     source: ButtonSource,
@@ -156,7 +148,7 @@ impl PressKey {
     }
 }
 
-/// Unique identity of one accepted press, including a restart of the same key.
+/// A restart of the same key gets a new id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PressId(u64);
 
@@ -181,7 +173,6 @@ impl PressToken {
     }
 }
 
-/// State retained from `Down` until the exactly-once terminal event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ActivePress {
     token: PressToken,
@@ -192,26 +183,25 @@ pub(crate) struct ActivePress {
     target: ActionDispatchTarget,
 }
 
-/// Runtime-only state of the action semantics attached to one active press.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PressBehavior {
     /// Gesture lifecycles dispatch their semantic action separately.
     LifecycleOnly,
-    /// Existing behavior: fire once when the press starts.
     Immediate(Action),
-    /// Wait for either release or the threshold, whichever occurs first.
     LongPressPending {
         short: Action,
         long: Action,
         deadline: Instant,
     },
-    /// The long action fired; release must not also fire the short action.
+    /// Release must not also fire the short action.
     LongPressFired,
-    /// Wait for release, which fires `click` unless the wheel moved first.
-    WheelHoldPending { click: Action },
-    /// The wheel moved during the press, which made it a virtual thumb wheel;
+    /// A wheel-hold or drag-hold press that has not been used yet.
+    HoldPending {
+        click: Action,
+    },
+    /// The hold was used, as a virtual thumb wheel or a trackpad drag, so
     /// release fires nothing.
-    WheelHoldScrolled,
+    HoldUsed,
     /// A chord took this press; release fires nothing and ends it.
     ChordConsumed,
     /// A completed chord, which ends with the first of its two member presses.
@@ -232,7 +222,10 @@ impl PressBehavior {
                 long: binding.long().clone(),
                 deadline: pressed_at + LONG_PRESS_THRESHOLD,
             },
-            Some(Binding::WheelHold(binding)) => Self::WheelHoldPending {
+            Some(Binding::WheelHold(binding)) => Self::HoldPending {
+                click: binding.click().clone(),
+            },
+            Some(Binding::DragHold(binding)) => Self::HoldPending {
                 click: binding.click().clone(),
             },
         }
@@ -244,8 +237,8 @@ impl PressBehavior {
             Self::LifecycleOnly
             | Self::Immediate(_)
             | Self::LongPressFired
-            | Self::WheelHoldPending { .. }
-            | Self::WheelHoldScrolled
+            | Self::HoldPending { .. }
+            | Self::HoldUsed
             | Self::ChordConsumed
             | Self::Chord { .. } => None,
         }
@@ -257,8 +250,8 @@ impl PressBehavior {
             Self::LifecycleOnly
             | Self::LongPressPending { .. }
             | Self::LongPressFired
-            | Self::WheelHoldPending { .. }
-            | Self::WheelHoldScrolled
+            | Self::HoldPending { .. }
+            | Self::HoldUsed
             | Self::ChordConsumed => None,
         }
     }
@@ -266,21 +259,19 @@ impl PressBehavior {
     fn release_action(&self) -> Option<&Action> {
         match self {
             Self::LongPressPending { short, .. } => Some(short),
-            Self::WheelHoldPending { click } => Some(click),
+            Self::HoldPending { click } => Some(click),
             Self::LifecycleOnly
             | Self::Immediate(_)
             | Self::LongPressFired
-            | Self::WheelHoldScrolled
+            | Self::HoldUsed
             | Self::ChordConsumed
             | Self::Chord { .. } => None,
         }
     }
 
-    /// The wheel moved while this press was down. A wheel-hold press stops
-    /// owing its click; any other press is left as it is.
-    fn wheel_moved(&mut self) {
-        if matches!(self, Self::WheelHoldPending { .. }) {
-            *self = Self::WheelHoldScrolled;
+    fn hold_used(&mut self) {
+        if matches!(self, Self::HoldPending { .. }) {
+            *self = Self::HoldUsed;
         }
     }
 
@@ -310,7 +301,6 @@ impl ActivePress {
         self.token.key.source.device_key()
     }
 
-    /// Whether the OS input hook, rather than an HID++ session, captured it.
     pub(crate) fn captured_by_os_hook(&self) -> bool {
         matches!(self.token.key.source, ButtonSource::OsHook(..))
     }
@@ -355,7 +345,6 @@ impl ActivePress {
     }
 }
 
-/// Why an accepted press ended without its ordinary physical release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CancelReason {
     /// A duplicate `Down` proved that the previous release was lost.
@@ -366,28 +355,21 @@ pub(crate) enum CancelReason {
     SourceEnded,
     /// Bindings, profiles, or queue generation changed under the press.
     Invalidated,
-    /// The agent is exiting gracefully.
     Shutdown,
 }
 
-/// How an accepted press reached its exactly-once terminal event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EndReason {
-    /// The physical release edge was observed.
     Released,
-    /// Capture could no longer guarantee the matching release.
     Canceled(CancelReason),
 }
 
-/// Typed output from the lifecycle worker.
 pub(crate) enum ButtonRuntimeEvent {
     Started(ActivePress),
     Ended {
         press: ActivePress,
         reason: EndReason,
     },
-    /// An action admitted by an active press: a gesture, a long-press
-    /// threshold, or a short release.
     Triggered {
         press: ActivePress,
         action: Action,
@@ -397,19 +379,10 @@ pub(crate) enum ButtonRuntimeEvent {
 /// Inputs cannot represent `Up + action` or a source-authored `Cancel`.
 enum ButtonInput {
     Down(ActivePress),
-    Up {
-        key: PressKey,
-        released_at: Instant,
-    },
+    Up { key: PressKey, released_at: Instant },
     Pulse(ActivePress),
-    TriggerWhilePressed {
-        token: PressToken,
-        action: Action,
-    },
-    /// The wheel moved while the press `token` was down.
-    WheelWhilePressed {
-        token: PressToken,
-    },
+    TriggerWhilePressed { token: PressToken, action: Action },
+    HoldUsedWhilePressed { token: PressToken },
 }
 
 enum ButtonCommand {
@@ -423,11 +396,6 @@ enum ButtonCommand {
     Wake,
 }
 
-struct ShutdownRequest {
-    done: mpsc::SyncSender<()>,
-}
-
-/// Sole owner of active press records.
 #[derive(Default)]
 struct ButtonState {
     active: HashMap<PressKey, ActivePress>,
@@ -453,14 +421,13 @@ impl ButtonState {
         self.active.remove(&token.key)
     }
 
-    /// Record wheel movement on the exact press `token`, if it is still live.
-    fn wheel_moved(&mut self, token: &PressToken) {
+    fn hold_used(&mut self, token: &PressToken) {
         if let Some(press) = self.active.get_mut(&token.key)
             && press.token == *token
         {
-            press.behavior.wheel_moved();
-            // A press that already scrolled cannot chord.
-            if press.behavior == PressBehavior::WheelHoldScrolled {
+            press.behavior.hold_used();
+            // A press already used as a hold cannot chord.
+            if press.behavior == PressBehavior::HoldUsed {
                 press.chord = None;
             }
         }
@@ -476,9 +443,8 @@ impl ButtonState {
         )
     }
 
-    /// The G-key presses `source` holds: they belong to the M profile that
-    /// was active when they went down, and another profile's release must
-    /// not end them. The source's other presses keep running.
+    /// G-key presses belong to the M profile that was active when they went
+    /// down, and another profile's release must not end them.
     fn cancel_g_keys(&mut self, source: &ButtonSource) -> Vec<ActivePress> {
         self.cancel_where(|key| {
             key.source == *source && matches!(key.control, PressControl::Button(ButtonId::GKey(_)))
@@ -497,12 +463,17 @@ impl ButtonState {
         // A lifecycle-only press (a gesture hold) holds no output, and its own
         // swipe may be what changed the hovered window (Next Desktop). Follow
         // the pointer instead of canceling, so one hold can chain swipes; the
-        // press-time focus fallback stays with it. A press a chord consumed
-        // holds none either: the chord's own press answers for its output.
+        // press-time focus fallback stays with it. A hold already used (a
+        // drag hold mid-swipe, a wheel hold that scrolled) owes no output
+        // either, and a drag through Spaces moves the window under it. A press
+        // a chord consumed holds none: the chord's own press answers for its
+        // output.
         for press in self.active.values_mut() {
             if matches!(
                 press.behavior,
-                PressBehavior::LifecycleOnly | PressBehavior::ChordConsumed
+                PressBehavior::LifecycleOnly
+                    | PressBehavior::HoldUsed
+                    | PressBehavior::ChordConsumed
             ) && let ActionDispatchTarget::Pointer { target, .. } = &mut press.target
             {
                 *target = current;
@@ -593,17 +564,18 @@ impl ButtonInputHandle {
         chord: Option<ChordMember>,
         target: ActionDispatchTarget,
     ) -> Option<PressToken> {
-        self.try_down(
-            ButtonSource::hook_device(device),
-            button,
-            binding,
-            chord,
+        let pressed_at = Instant::now();
+        self.try_press(
+            PressKey::new(ButtonSource::hook_device(device), button),
+            PressBehavior::new(binding, pressed_at),
+            chord.map(|member| Box::new(member.arm(pressed_at))),
             target,
+            ButtonInput::Down,
         )
     }
 
     pub(crate) fn try_hook_up(&self, device: Option<&EventDevice>, button: ButtonId) -> bool {
-        self.try_up(ButtonSource::hook_device(device), button)
+        self.try_up(PressKey::new(ButtonSource::hook_device(device), button))
     }
 
     pub(crate) fn try_hook_key_down(
@@ -612,28 +584,17 @@ impl ButtonInputHandle {
         action: &Action,
         target: ActionDispatchTarget,
     ) -> Option<PressToken> {
-        let generation = self.generation.load(Ordering::Acquire);
-        let press = self.new_press(
+        self.try_press(
             PressKey::for_key(ButtonSource::current_hook(), keycode),
             PressBehavior::Immediate(action.clone()),
             None,
-            generation,
             target,
-        );
-        let token = press.token.clone();
-        self.try_input(generation, ButtonInput::Down(press))
-            .then_some(token)
+            ButtonInput::Down,
+        )
     }
 
     pub(crate) fn try_hook_key_up(&self, keycode: u16) -> bool {
-        let generation = self.generation.load(Ordering::Acquire);
-        self.try_input(
-            generation,
-            ButtonInput::Up {
-                key: PressKey::for_key(ButtonSource::current_hook(), keycode),
-                released_at: Instant::now(),
-            },
-        )
+        self.try_up(PressKey::for_key(ButtonSource::current_hook(), keycode))
     }
 
     pub(crate) fn cancel_hook_thread(&self) {
@@ -656,17 +617,18 @@ impl ButtonInputHandle {
         chord: Option<ChordMember>,
         target: ActionDispatchTarget,
     ) -> Option<PressToken> {
-        self.try_down(
-            ButtonSource::Hidpp(session.clone()),
-            button,
-            binding,
-            chord,
+        let pressed_at = Instant::now();
+        self.try_press(
+            PressKey::new(ButtonSource::Hidpp(session.clone()), button),
+            PressBehavior::new(binding, pressed_at),
+            chord.map(|member| Box::new(member.arm(pressed_at))),
             target,
+            ButtonInput::Down,
         )
     }
 
     pub(crate) fn try_hidpp_up(&self, session: &HidppSessionId, button: ButtonId) -> bool {
-        self.try_up(ButtonSource::Hidpp(session.clone()), button)
+        self.try_up(PressKey::new(ButtonSource::Hidpp(session.clone()), button))
     }
 
     pub(crate) fn try_hidpp_pulse(
@@ -676,15 +638,14 @@ impl ButtonInputHandle {
         binding: Option<&Binding>,
         target: ActionDispatchTarget,
     ) -> bool {
-        let generation = self.generation.load(Ordering::Acquire);
-        let press = self.new_press(
+        self.try_press(
             PressKey::new(ButtonSource::Hidpp(session.clone()), button),
             PressBehavior::new(binding, Instant::now()),
             None,
-            generation,
             target,
-        );
-        self.try_input(generation, ButtonInput::Pulse(press))
+            ButtonInput::Pulse,
+        )
+        .is_some()
     }
 
     pub(crate) fn try_trigger_while_pressed(&self, token: &PressToken, action: &Action) -> bool {
@@ -701,16 +662,20 @@ impl ButtonInputHandle {
         )
     }
 
-    /// Tell the press `token` that the wheel moved while it was down, so a
-    /// wheel-hold press does not also fire its click on release.
-    pub(crate) fn try_wheel_while_pressed(&self, token: &PressToken) -> bool {
+    /// A binding, profile or capture-owner change since the press ends its
+    /// generation.
+    pub(crate) fn is_current(&self, token: &PressToken) -> bool {
+        token.generation == self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_hold_used_while_pressed(&self, token: &PressToken) -> bool {
         let generation = self.generation.load(Ordering::Acquire);
         if token.generation != generation {
             return false;
         }
         self.try_input(
             generation,
-            ButtonInput::WheelWhilePressed {
+            ButtonInput::HoldUsedWhilePressed {
                 token: token.clone(),
             },
         )
@@ -726,7 +691,6 @@ impl ButtonInputHandle {
         )));
     }
 
-    /// End the G-key presses `session` holds, leaving its other keys down.
     pub(crate) fn cancel_hidpp_g_keys(&self, session: &HidppSessionId) {
         self.try_command(ButtonCommand::CancelGKeys(ButtonSource::Hidpp(
             session.clone(),
@@ -738,41 +702,32 @@ impl ButtonInputHandle {
         self.wake();
     }
 
-    /// Make an idle worker re-read state published outside its queue. A full
-    /// queue drops the wake harmlessly: the worker is not blocked then, and
-    /// it re-reads that state between commands.
+    /// A full queue drops the wake harmlessly: the worker is not blocked then,
+    /// and it re-reads state published outside its queue between commands.
     fn wake(&self) {
         let _ = self.events.try_send(ButtonCommand::Wake);
     }
 
-    fn try_down(
+    fn try_press(
         &self,
-        source: ButtonSource,
-        button: ButtonId,
-        binding: Option<&Binding>,
-        chord: Option<ChordMember>,
+        key: PressKey,
+        behavior: PressBehavior,
+        chord: Option<Box<ChordArm>>,
         target: ActionDispatchTarget,
+        input: fn(ActivePress) -> ButtonInput,
     ) -> Option<PressToken> {
         let generation = self.generation.load(Ordering::Acquire);
-        let pressed_at = Instant::now();
-        let press = self.new_press(
-            PressKey::new(source, button),
-            PressBehavior::new(binding, pressed_at),
-            chord.map(|member| Box::new(member.arm(pressed_at))),
-            generation,
-            target,
-        );
+        let press = self.new_press(key, behavior, chord, generation, target);
         let token = press.token.clone();
-        self.try_input(generation, ButtonInput::Down(press))
-            .then_some(token)
+        self.try_input(generation, input(press)).then_some(token)
     }
 
-    fn try_up(&self, source: ButtonSource, button: ButtonId) -> bool {
+    fn try_up(&self, key: PressKey) -> bool {
         let generation = self.generation.load(Ordering::Acquire);
         self.try_input(
             generation,
             ButtonInput::Up {
-                key: PressKey::new(source, button),
+                key,
                 released_at: Instant::now(),
             },
         )
@@ -833,7 +788,6 @@ impl ButtonInputHandle {
     }
 }
 
-/// Unique owner of the lifecycle worker and its graceful shutdown handshake.
 pub(crate) struct ButtonRuntimeOwner {
     input: ButtonInputHandle,
     shutdown: mpsc::Sender<ShutdownRequest>,
@@ -872,29 +826,14 @@ impl ButtonRuntimeOwner {
     }
 
     fn shutdown_with_timeout(&mut self, timeout: Duration) -> bool {
-        let Some(worker) = self.worker.take() else {
-            return true;
-        };
         self.input.stop_accepting();
-        let (done, wait) = mpsc::sync_channel(0);
-        if self.shutdown.send(ShutdownRequest { done }).is_err() {
-            let _ = worker.join();
-            return false;
-        }
-        // Send the wake only after the shutdown request is visible. Otherwise
-        // an idle worker could consume it first and block again on `events`.
-        self.input.wake();
-        if wait.recv_timeout(timeout).is_err() {
-            warn!("button lifecycle worker did not shut down before the deadline");
-            // Dropping a JoinHandle detaches the worker; the queued request
-            // still makes it exit if the current terminal handler returns.
-            return false;
-        }
-        if worker.join().is_err() {
-            warn!("button lifecycle worker panicked during shutdown");
-            return false;
-        }
-        true
+        stop_worker(
+            &mut self.worker,
+            timeout,
+            "button lifecycle",
+            |request| self.shutdown.send(request).is_ok(),
+            || self.input.wake(),
+        )
     }
 }
 

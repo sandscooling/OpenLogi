@@ -21,7 +21,6 @@ use super::{
     needs_attention,
 };
 
-/// A healthy agent with no devices, no app in front, and Flow off.
 fn snapshot() -> AgentSnapshot {
     AgentSnapshot {
         status: AgentStatus {
@@ -55,7 +54,6 @@ fn discharging(percentage: u8) -> BatteryInfo {
     }
 }
 
-/// A device in `slot` of a Bolt receiver, identified by `unit`.
 fn paired(slot: u8, codename: &str, unit: [u8; 4], online: bool) -> PairedDevice {
     PairedDevice {
         slot,
@@ -78,7 +76,6 @@ fn paired(slot: u8, codename: &str, unit: [u8; 4], online: bool) -> PairedDevice
     }
 }
 
-/// A receiver of product `product_id` holding `paired`.
 fn receiver(product_id: u16, uid: &str, paired: Vec<PairedDevice>) -> DeviceInventory {
     DeviceInventory {
         receiver: ReceiverInfo {
@@ -236,8 +233,7 @@ fn a_device_known_only_by_its_receiver_slot_opens_the_main_window() {
     assert_eq!(menu.devices[0].state, DeviceState::Offline(None));
 }
 
-/// The menu remembers readings by device, not by receiver slot alone: a
-/// keyboard paired into a mouse's slot must not start from the mouse's
+/// A keyboard paired into a mouse's slot must not start from the mouse's
 /// readings, while the mouse asleep is still the mouse.
 #[test]
 fn a_device_paired_into_another_s_slot_is_remembered_apart_from_it() {
@@ -559,7 +555,6 @@ fn the_battery_glyph_fills_to_the_nearest_quarter() {
 }
 
 mod controls {
-    //! What a device's submenu offers to change, and when it greys out.
 
     use openlogi_agent_core::orchestrator::SettingError;
     use openlogi_core::config::{
@@ -588,7 +583,6 @@ mod controls {
     const MOUSE_KEY: &str = "unit:4f4c4401";
     const UNIT: [u8; 4] = [0x4f, 0x4c, 0x44, 0x01];
 
-    /// A device of `kind` with `capabilities` in slot 1 of a Bolt receiver.
     fn bolt_device(kind: DeviceKind, capabilities: Capabilities, online: bool) -> PairedDevice {
         let mut device = paired(1, "MX Master 3S", UNIT, online);
         device.kind = kind;
@@ -611,8 +605,7 @@ mod controls {
         TrayMenu::new(&snapshot, config).devices[0].clone()
     }
 
-    /// The key the agent writes a device's settings under on the link of
-    /// [`row`] — the route an offline device resolves through.
+    /// An offline device resolves through this route.
     fn route_key(device: &PairedDevice) -> String {
         let inventory = receiver(BOLT, "AA", vec![device.clone()]);
         let route = DeviceRoute::for_slot(&inventory, device.slot);
@@ -678,7 +671,7 @@ mod controls {
         config.set_dpi_presets(MOUSE_KEY, vec![dpi(800), dpi(1600), dpi(3200)]);
         config.set_dpi(MOUSE_KEY, dpi(1600));
         let row = row(mouse(true), &config);
-        assert!(row.reads().dpi && row.reads().wheel);
+        assert!(row.reads().contains(Reads::DPI | Reads::WHEEL));
 
         let mut memory = DeviceMemory::default();
         memory.start_reading();
@@ -758,7 +751,7 @@ mod controls {
             },
         );
         let row = row(device, &config);
-        assert!(!row.reads().any(), "an offline device answers no read");
+        assert!(row.reads().is_empty(), "an offline device answers no read");
 
         // What it read before it went to sleep is not what it gets back.
         let mut memory = DeviceMemory::default();
@@ -883,12 +876,7 @@ mod controls {
         let reads = row.reads();
         assert_eq!(
             reads,
-            Reads {
-                fn_lock: true,
-                backlight: true,
-                disabled_keys: true,
-                ..Reads::default()
-            },
+            Reads::FN_LOCK | Reads::BACKLIGHT | Reads::DISABLED_KEYS,
             "a keyboard reads what it has, and nothing of a mouse's"
         );
 
@@ -969,8 +957,6 @@ mod controls {
         );
     }
 
-    /// A keyboard that answered: Fn lock off, its backlight on and held, and
-    /// Caps Lock and an unknown key disabled, with Insert disableable too.
     fn read_keyboard() -> (DeviceRow, DeviceMemory, DisableKeysMask) {
         let row = row(keyboard(true), &Config::default());
         let unknown = DisableKeysMask::from_bits_retain(0x80);
@@ -1008,7 +994,6 @@ mod controls {
         let entries = row.entries(&memory);
         assert_eq!(choice(&entries, "Automatic brightness"), (false, None));
 
-        // Offline, what it last read still shows, greyed out.
         let offline = super::super::DeviceRow {
             state: super::super::DeviceState::Offline(None),
             ..row.clone()
@@ -1033,11 +1018,7 @@ mod controls {
 
     #[test]
     fn a_read_under_way_does_not_undo_a_change_made_meanwhile() {
-        let dpi_and_wheel = Reads {
-            dpi: true,
-            wheel: true,
-            ..Reads::default()
-        };
+        let dpi_and_wheel = Reads::DPI | Reads::WHEEL;
         let ratchet = SmartShiftStatus {
             mode: SmartShiftMode::Ratchet,
             auto_disengage: SmartShiftAutoDisengage::Permanent,
@@ -1244,7 +1225,7 @@ mod controls {
                 .iter()
                 .all(|(.., change)| change.is_none())
         );
-        assert!(!row_with(&unplugged, true).reads().any());
+        assert!(row_with(&unplugged, true).reads().is_empty());
     }
 
     #[test]

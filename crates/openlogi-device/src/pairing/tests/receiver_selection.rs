@@ -31,10 +31,26 @@ fn backend(tag: &str) -> ReplayBackend {
     )
 }
 
-/// Replays `receivers` — `(name, product ID, unique ID)` — in enumeration
-/// order. Each receiver answers only its unique-ID read.
+/// `receivers` are `(name, product ID, unique ID)`. Each answers only its
+/// unique-ID read.
 fn backend_with(tag: &str, receivers: &[(&str, u16, &str)]) -> ReplayBackend {
-    let mut nodes = Vec::new();
+    let mut nodes = vec![ReplayNode {
+        info: NodeInfo {
+            id: node_id(tag, "denied-keyboard"),
+            vendor_id: 0x046d,
+            product_id: 0xb35b,
+            usage_page: 0xff00,
+            usage_id: 2,
+            name: "Unrelated keyboard".into(),
+            manufacturer: None,
+            serial_number: None,
+        },
+        presence: NodePresence::Present,
+        open_outcome: OpenOutcome::Denied,
+        channel: None,
+        raw_writer: RawWriterAvailability::Unavailable,
+        receiver_slots: Vec::new(),
+    }];
     let mut channels = Vec::new();
     let mut cassettes = Vec::new();
     for &(name, product_id, uid) in receivers {
@@ -409,8 +425,7 @@ fn unifying_serial(uid: &str) -> [u8; 4] {
         .to_be_bytes()
 }
 
-/// Two Unifying receivers share one product ID; only the unique ID tells
-/// them apart.
+/// They share one product ID; only the unique ID tells them apart.
 fn two_unifying(tag: &str) -> ReplayBackend {
     backend_with(
         tag,

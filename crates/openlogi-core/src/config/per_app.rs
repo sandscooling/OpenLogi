@@ -1,12 +1,3 @@
-//! Per-application profiles: the button and chord overrides a device stores
-//! for one application, and how the application in front is matched to them.
-//!
-//! An override replaces a whole button or chord with a single action. Editing
-//! addresses a profile by its exact key; matching goes through [`overlay_for`], which
-//! also falls back from a Windows executable path to that executable's
-//! `exe:<filename>` key, and then to the `app:<alias>` key of the
-//! [`Config::apps`] alias that lists the application.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Config, chords_supported};
@@ -14,12 +5,7 @@ use crate::app::{overlay_for, profile_key_for};
 use crate::binding::{Action, Binding, ButtonId, ChordId};
 
 impl Config {
-    /// Resolve the effective binding map for `device_key`, overlaying the
-    /// per-app entry for `bundle_id` (if any) on top of the global per-device
-    /// `bindings`. A per-app override replaces the whole button with a
-    /// [`Binding::Single`]; everything else falls through.
-    ///
-    /// Returns an empty map when the device has no recorded bindings yet.
+    /// A per-app override replaces the whole button with a [`Binding::Single`].
     /// Callers (the GUI / hook) layer their own defaults on top.
     #[must_use]
     pub fn effective_bindings(
@@ -64,9 +50,7 @@ impl Config {
         out
     }
 
-    /// Records a per-app override. Creates the device + app entries as
-    /// needed; passing an action of `None` removes the override and prunes
-    /// the empty app map.
+    /// Passing an action of `None` removes the override.
     pub fn set_per_app_binding(
         &mut self,
         device_key: &str,
@@ -75,9 +59,7 @@ impl Config {
         action: Option<Action>,
     ) {
         let entry = self
-            .devices
-            .entry(device_key.to_string())
-            .or_default()
+            .device_mut(device_key)
             .per_app_bindings
             .entry(bundle_id.to_string())
             .or_default();
@@ -99,7 +81,7 @@ impl Config {
     /// it off: they have nothing left to turn off, and would keep an application
     /// listed as a profile with nothing in it.
     pub fn set_chord(&mut self, device_key: &str, chord: ChordId, action: Option<Action>) {
-        let device = self.devices.entry(device_key.to_string()).or_default();
+        let device = self.device_mut(device_key);
         if let Some(action) = action {
             device.chords.insert(chord, action);
             return;
@@ -123,7 +105,7 @@ impl Config {
         chord: ChordId,
         action: Option<Action>,
     ) {
-        let device = self.devices.entry(device_key.to_string()).or_default();
+        let device = self.device_mut(device_key);
         let overlay = device
             .per_app_chords
             .entry(bundle_id.to_string())
@@ -141,15 +123,11 @@ impl Config {
             .retain(|_, overlay| !overlay.is_empty());
     }
 
-    /// The overrides `device_key` stores for the application key `app`,
-    /// or `None` when it has no profile for it.
-    ///
-    /// Exact key, deliberately: this answers "what did the user author under
-    /// this key", which is what an editor needs to show and to clear. The
-    /// question [`Self::has_app_override`] answers ("will the app in front hit
-    /// a profile") is the matcher's, and goes through the same `exe:` and
-    /// alias fallbacks the matcher does. The two look interchangeable and are
-    /// not.
+    /// Exact key, deliberately: this answers "what did the user author under this
+    /// key", which is what an editor needs to show and to clear. The question
+    /// [`Self::has_app_override`] answers — "will the app in front hit a profile" —
+    /// is the matcher's, and goes through the same `exe:` and alias fallbacks the
+    /// matcher does. The two look interchangeable and are not.
     #[must_use]
     pub fn per_app_overrides(
         &self,
@@ -233,10 +211,8 @@ impl Config {
             })
     }
 
-    /// The key of the profile `device_key` runs the foreground application
-    /// `app` under, matched as [`Self::effective_bindings`] matches it — the
-    /// exact key, an `exe:<filename>` key, or an `app:<alias>` key — or `None`
-    /// when the global bindings apply.
+    /// Matched as [`Self::effective_bindings`] matches it; `None` when the global
+    /// bindings apply.
     #[must_use]
     pub fn app_profile_for(&self, device_key: &str, app: &str) -> Option<&str> {
         profile_key_for(
@@ -246,9 +222,8 @@ impl Config {
         )
     }
 
-    /// The first per-app profile, by device and then key, whose `app:` key
-    /// names an alias [`Self::apps`] does not define, as `(device, key)`.
-    /// Such a profile could never apply, so loading rejects it.
+    /// A profile whose `app:` key names no defined alias could never apply, so
+    /// loading rejects it.
     #[cfg(feature = "fs")]
     pub(super) fn undefined_app_alias(&self) -> Option<(&str, &str)> {
         self.devices.iter().find_map(|(device_key, device)| {

@@ -4,25 +4,20 @@ use std::assert_matches;
 use std::sync::{Arc, Mutex};
 
 use super::*;
+use crate::DeviceRoute;
 use crate::channel::scripted::{ScriptedRawHidChannel, feature_error, scripted_channel};
 
-/// The `0x1815` feature index on the scripted keyboard.
 const HOSTS_INDEX: u8 = 0x0c;
-/// HID++ 2.0 `InvalidFunctionId`.
 const INVALID_FUNCTION: u8 = 0x07;
-/// HID++ 2.0 `Busy`.
 const BUSY: u8 = 0x08;
 
-/// One host slot as the scripted keyboard stores it.
 #[derive(Clone)]
 struct Slot {
     /// `getHostInfo` status: 0 empty, 1 paired.
     status: u8,
-    /// `getHostInfo` bus type.
     bus: u8,
-    /// The stored name buffer, `max` bytes long.
+    /// `max` bytes long.
     name: Vec<u8>,
-    /// The name length `getHostInfo` reports.
     name_len: u8,
     /// The longest name the slot stores.
     max: u8,
@@ -56,7 +51,6 @@ impl Slot {
     }
 }
 
-/// A three-slot Easy-Switch keyboard.
 struct Keyboard {
     /// `getFeatureInfos` byte 0.
     capabilities: u8,
@@ -67,23 +61,19 @@ struct Keyboard {
     declines: Vec<u8>,
     /// A function answered with `Busy`.
     busy: Option<u8>,
-    /// Whether a name write changes the stored name.
     takes_writes: bool,
     /// A function, 3 or 7, whose replies name the next slot.
     echoes_next_slot: Option<u8>,
-    /// Whether name replies name the next chunk's offset.
     echoes_next_offset: bool,
-    /// Every name read, as `(slot, offset)`.
+    /// `(slot, offset)`.
     name_reads: Vec<(u8, u8)>,
-    /// Every OS read, by slot.
     os_reads: Vec<u8>,
-    /// Every name write, as `(slot, offset, bytes)`.
+    /// `(slot, offset, bytes)`.
     writes: Vec<(u8, u8, Vec<u8>)>,
 }
 
 /// macOS 15.2.3.
 const MACOS_15_2: [u8; 6] = [6, 15, 0, 2, 0, 3];
-/// Windows 10.0.
 const WINDOWS_10: [u8; 6] = [1, 10, 0, 0, 0, 0];
 
 impl Keyboard {
@@ -270,6 +260,22 @@ async fn reads_every_slot_with_its_name_and_os() {
     // is not asked for a name or an OS.
     assert_eq!(keyboard.name_reads, [(0, 0), (1, 0), (1, 14)]);
     assert_eq!(keyboard.os_reads, [0, 1]);
+}
+
+#[tokio::test]
+async fn a_named_slot_with_empty_status_is_paired_and_can_be_renamed() {
+    let keyboard = Arc::new(Mutex::new(Keyboard::new()));
+    keyboard.lock().expect("keyboard lock").slots[0].status = 0;
+    let shared = keyboard_channel(&keyboard).await;
+    let hosts = get_easy_switch_hosts_on(&shared).await.expect("the read");
+    assert!(hosts.slots[0].paired);
+    assert_eq!(hosts.slots[0].name.as_deref(), Some("MacBook Pro"));
+    assert!(!hosts.slots[2].paired);
+
+    let renamed = rename_easy_switch_host_on(&shared, 0, "Studio")
+        .await
+        .expect("a named slot can be renamed despite its status");
+    assert_eq!(renamed.slots[0].name.as_deref(), Some("Studio"));
 }
 
 #[tokio::test]
@@ -492,8 +498,6 @@ async fn a_current_slot_outside_the_slots_is_no_current_slot() {
     assert_eq!(hosts.slots.len(), 3);
 }
 
-/// Reads whose replies answer another request: the name of the next slot,
-/// the next chunk of the name, and the OS of the next slot.
 #[tokio::test]
 async fn a_reply_for_another_slot_or_offset_fails_the_read() {
     let keyboards = [
