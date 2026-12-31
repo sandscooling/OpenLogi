@@ -1684,6 +1684,136 @@ fn a_press_held_across_a_wake_does_not_lock() {
     left.assert_nothing_queued();
 }
 
+/// A hook that stops takes its device threads with it, and closing a thread's
+/// virtual device lets its locked button up. The reinstalled hook reads the same
+/// mouse on a new thread, so the first click there must be an ordinary one: a
+/// lock carried over would swallow it.
+#[test]
+fn a_reinstalled_hook_starts_without_the_old_hooks_lock() {
+    let hooks: SharedHookMaps = Arc::new(RwLock::new(HookMaps {
+        click_lock: Some(Duration::ZERO),
+        ..HookMaps::default()
+    }));
+    let device_thread = |edges: &[bool]| -> Vec<EventDisposition> {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    edges
+                        .iter()
+                        .map(|&pressed| handle_left_button(pressed, &hooks, &NO_WAKE))
+                        .collect()
+                })
+                .join()
+                .expect("device thread")
+        })
+    };
+
+    // Every way a stop can leave the state: armed, locked and unlocking.
+    for (edges, last) in [
+        (&[true][..], EventDisposition::PassThrough),
+        (&[true, false][..], EventDisposition::Suppress),
+        (&[true, false, true][..], EventDisposition::Suppress),
+    ] {
+        assert_eq!(device_thread(edges).last(), Some(&last), "{edges:?}");
+        assert_eq!(
+            device_thread(&[true, false, true, false]),
+            [
+                EventDisposition::PassThrough,
+                EventDisposition::Suppress,
+                EventDisposition::Suppress,
+                EventDisposition::PassThrough,
+            ],
+            "after a stop at {edges:?}, the new thread locks and unlocks from scratch"
+        );
+    }
+}
+
+/// A chord held when the hook stops gets no release, so the stop has to end it
+/// and both its members. The reinstalled hook then sees the same buttons go down
+/// on a new thread, and they chord again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chord_held_across_a_hook_stop_ends_and_works_after_the_reinstall() {
+    use super::super::button::{ButtonRuntimeEvent, CancelReason, EndReason};
+
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let mut chords = openlogi_core::config::Config::default();
+    chords.app_settings.chords.window_ms = 150.into();
+    chords
+        .devices
+        .entry("mouse".into())
+        .or_default()
+        .chords
+        // Acts on nothing here: the test handler only records events.
+        .insert("Back+Forward".parse().expect("valid chord"), Action::Copy);
+    let hooks: SharedHookMaps = Arc::new(RwLock::new(HookMaps {
+        chords: ChordTable::for_device(&chords, Some("mouse"), None),
+        bindings: BTreeMap::from([
+            (ButtonId::Back, Action::None.into()),
+            (ButtonId::Forward, Action::None.into()),
+        ]),
+        ..HookMaps::default()
+    }));
+    let mouse = EventDevice {
+        vendor_id: Some(0x046d),
+        ..EventDevice::default()
+    };
+    let recv = || {
+        events
+            .recv_timeout(Duration::from_secs(1))
+            .expect("button worker should emit an event")
+    };
+
+    for hook in ["first", "reinstalled"] {
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for id in [ButtonId::Back, ButtonId::Forward] {
+                    let disposition = handle_button(
+                        id,
+                        true,
+                        Some(&mouse),
+                        &[],
+                        &hooks,
+                        &NO_WAKE,
+                        &dispatcher,
+                        || None,
+                    );
+                    assert_eq!(disposition, EventDisposition::Suppress, "{hook}: {id}");
+                }
+            });
+        });
+        let started: Vec<PressControl> = std::iter::repeat_with(&recv)
+            .take(3)
+            .map(|event| match event {
+                ButtonRuntimeEvent::Started(press) => press.control().clone(),
+                ButtonRuntimeEvent::Ended { .. } | ButtonRuntimeEvent::Triggered { .. } => {
+                    panic!("{hook}: nothing ends or fires before the stop")
+                }
+            })
+            .collect();
+        assert_eq!(
+            started,
+            [
+                PressControl::Button(ButtonId::Back),
+                PressControl::Button(ButtonId::Forward),
+                PressControl::Chord("Back+Forward".parse().expect("valid chord")),
+            ],
+            "{hook}"
+        );
+
+        // What the agent does once the stopped hook's threads are gone.
+        dispatcher.cancel_hook_buttons();
+        for _ in 0..3 {
+            let ButtonRuntimeEvent::Ended { reason, .. } = recv() else {
+                panic!("{hook}: the stop only ends presses");
+            };
+            assert_eq!(reason, EndReason::Canceled(CancelReason::SourceEnded));
+        }
+    }
+    assert!(owner.shutdown());
+    assert!(events.try_recv().is_err(), "nothing was left held");
+}
+
 /// The epoch moves on the suspend itself, so a lock is already stale in the gap
 /// between the thaw and logind reporting the resume.
 #[tokio::test]
