@@ -831,9 +831,7 @@ pub fn start(
                     handle_moved(delta_x, delta_y, &hooks, &dispatcher)
                 }
                 MouseEvent::CaptureInterrupted => {
-                    PRESSES.with_borrow_mut(ButtonPresses::interrupt);
-                    KEY_PRESSES.with_borrow_mut(HashMap::clear);
-                    dispatcher.cancel_hook_thread_buttons();
+                    interrupt_presses(&dispatcher);
                     scroll.cancel_hooks();
                     EventDisposition::PassThrough
                 }
@@ -876,6 +874,15 @@ pub fn start(
             None
         }
     }
+}
+
+/// End the presses this callback thread holds: the OS dropped input, or the
+/// device is going away. Click lock stays as it is, since its button is down
+/// only on the virtual device, which a next click or the thread's end releases.
+fn interrupt_presses(dispatcher: &ActionDispatcher) {
+    PRESSES.with_borrow_mut(ButtonPresses::interrupt);
+    KEY_PRESSES.with_borrow_mut(HashMap::clear);
+    dispatcher.cancel_hook_thread_buttons();
 }
 
 /// The gesture map can lack a `Click` key (a sparse / hand-edited map, or the

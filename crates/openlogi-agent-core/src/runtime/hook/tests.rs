@@ -2372,14 +2372,6 @@ fn a_lost_chord_member_release_leaves_nothing_held() {
     }
 }
 
-/// What the callback does with the interrupt a Linux device thread ends on.
-#[cfg(target_os = "linux")]
-fn end_device_capture(dispatcher: &ActionDispatcher) {
-    PRESSES.with_borrow_mut(ButtonPresses::interrupt);
-    KEY_PRESSES.with_borrow_mut(HashMap::clear);
-    dispatcher.cancel_hook_thread_buttons();
-}
-
 /// One mouse goes away with a chord held: its thread ends the chord and both
 /// members, and a shortcut another mouse holds stays down until its release.
 #[cfg(target_os = "linux")]
@@ -2415,6 +2407,7 @@ fn a_mouse_that_goes_away_ends_its_own_chord_and_no_other_mouses_hold() {
     PRESSES.with_borrow_mut(|presses| *presses = ButtonPresses::default());
     assert_eq!(edge(ButtonId::Back, true), EventDisposition::Suppress);
     held.follow(&recv());
+    let first_hold = held.0[0].token().clone();
     // Past the chord window, so the other mouse's Forward cannot join this Back.
     let ButtonRuntimeEvent::Triggered { .. } = recv() else {
         panic!("a lone member runs its own action once its window closes");
@@ -2424,7 +2417,7 @@ fn a_mouse_that_goes_away_ends_its_own_chord_and_no_other_mouses_hold() {
         scope.spawn(|| {
             assert_eq!(edge(ButtonId::Back, true), EventDisposition::Suppress);
             assert_eq!(edge(ButtonId::Forward, true), EventDisposition::Suppress);
-            end_device_capture(&dispatcher);
+            interrupt_presses(&dispatcher);
         });
     });
     for _ in 0..3 {
@@ -2439,10 +2432,23 @@ fn a_mouse_that_goes_away_ends_its_own_chord_and_no_other_mouses_hold() {
         assert_eq!(*reason, EndReason::Canceled(CancelReason::SourceEnded));
         held.follow(&event);
     }
-    assert_eq!(held.controls(), [PressControl::Button(ButtonId::Back)]);
+    // By token: the mouse that went away held a Back of its own.
+    assert_eq!(held.0.len(), 1);
+    assert_eq!(held.0[0].token(), &first_hold);
 
     assert_eq!(edge(ButtonId::Back, false), EventDisposition::Suppress);
-    held.follow(&recv());
+    let event = recv();
+    assert!(
+        matches!(
+            &event,
+            ButtonRuntimeEvent::Ended {
+                reason: EndReason::Released,
+                ..
+            }
+        ),
+        "the first mouse's press lasts until its own release"
+    );
+    held.follow(&event);
     assert!(held.0.is_empty());
     assert!(owner.shutdown());
     assert_eq!(events.try_iter().count(), 0);
@@ -2457,7 +2463,7 @@ fn a_mouse_that_goes_away_ends_its_own_chord_and_no_other_mouses_hold() {
 fn an_interrupt_leaves_click_lock_to_the_next_click() {
     let left = LeftButton::with_hold(Some(Duration::ZERO));
     left.lock();
-    end_device_capture(&left.dispatcher);
+    interrupt_presses(&left.dispatcher);
     assert_eq!(left.press(), EventDisposition::Suppress, "still locked");
     assert_eq!(left.release(), EventDisposition::PassThrough, "let go");
 
