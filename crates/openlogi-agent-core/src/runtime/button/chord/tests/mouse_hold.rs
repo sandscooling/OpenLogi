@@ -27,13 +27,7 @@ fn executor() -> ActionExecutor {
     ActionExecutor {
         dpi_cycle: Arc::default(),
         pointer_speeds: Arc::default(),
-        access: crate::hardware::DeviceAccess {
-            channel: openlogi_hid::CaptureChannelSlot::default(),
-            registry: openlogi_hid::ChannelRegistry::default(),
-            receiver_access: crate::receiver_access::ReceiverAccess::default(),
-            device_io: openlogi_hid::device_io_channel().1,
-            transport_turns: crate::hardware::TransportTurns::default(),
-        },
+        access: crate::test_support::device_access(),
         requests: tokio::sync::mpsc::unbounded_channel().0,
     }
 }
@@ -66,7 +60,7 @@ impl Rig {
             // Long enough that the wall clock a command is processed under
             // never expires a window. Timers are driven with explicit times.
             chords: ChordTable::new(
-                "mouse",
+                Some(&ConfigKey::legacy_model("mouse")),
                 Duration::from_mins(1),
                 [(id(ButtonId::Back, ButtonId::Forward), chord_click)],
             ),
@@ -422,7 +416,10 @@ fn a_repeated_press_balances_a_held_solo_and_a_held_chord() {
 fn losing_one_of_a_chords_two_captures_lets_its_button_up() {
     for lose_hook in [true, false] {
         let mut rig = Rig::new(Action::MiddleClick);
-        let session = ButtonSource::Hidpp(HidppSessionId::with_epoch("mouse", 7));
+        let session = ButtonSource::Hidpp(HidppSessionId::with_epoch(
+            &ConfigKey::legacy_model("mouse"),
+            7,
+        ));
         let hook = rig.down_back();
         let hidpp = rig.down_from(session.clone(), ButtonId::Forward, Action::MouseForward);
         assert_eq!(rig.edges(), [DOWN_MIDDLE]);

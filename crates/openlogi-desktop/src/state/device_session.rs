@@ -1,7 +1,7 @@
 use openlogi_core::device::ModelTransport;
 use openlogi_core::hid::ReceiverProtocol;
 use std::any::TypeId;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::disable_keys::DisableKeysDeviceState;
@@ -102,10 +102,54 @@ pub(super) struct DeviceSession {
     pub(super) light: LightDeviceState,
     pub(super) disable_keys: DisableKeysDeviceState,
     pub(super) writes: HashMap<TypeId, WriteTracker>,
+    /// Device revisions can overtake a write's buffered readback.
+    pub(super) refresh_after_pending: HashSet<TypeId>,
 }
 
 impl super::AppState {
-    pub(super) fn has_pending_device_write<T: 'static>(&self, key: &super::DeviceKey) -> bool {
+    pub(super) fn revalidate_device_settings(&mut self, key: &super::ConfigKey) {
+        let disable_keys_pending = matches!(
+            self.disable_keys_status(key),
+            Some(super::disable_keys::DisableKeysPersistenceStatus::Applying(
+                _
+            ))
+        );
+        if let Some(session) = self.devices.sessions.get_mut(key) {
+            if disable_keys_pending {
+                session
+                    .refresh_after_pending
+                    .insert(TypeId::of::<openlogi_core::hid::DisableKeysState>());
+            }
+            for kind in [
+                TypeId::of::<openlogi_core::hid::DpiInfo>(),
+                TypeId::of::<openlogi_core::hid::FnLockState>(),
+                TypeId::of::<openlogi_core::hid::SidetoneLevel>(),
+                TypeId::of::<openlogi_core::hid::ReportRateInfo>(),
+            ] {
+                if session
+                    .writes
+                    .get(&kind)
+                    .is_some_and(WriteTracker::has_pending)
+                {
+                    session.refresh_after_pending.insert(kind);
+                }
+            }
+        }
+        self.pointer.reads.revalidate_device_settings(key);
+        self.disable_keys_reads.revalidate_device_settings(key);
+    }
+
+    pub(super) fn take_device_write_refresh<T: 'static>(&mut self, key: &super::ConfigKey) -> bool {
+        if self.has_pending_device_write::<T>(key) {
+            return false;
+        }
+        self.devices
+            .sessions
+            .get_mut(key)
+            .is_some_and(|session| session.refresh_after_pending.remove(&TypeId::of::<T>()))
+    }
+
+    pub(super) fn has_pending_device_write<T: 'static>(&self, key: &super::ConfigKey) -> bool {
         self.devices
             .sessions
             .get(key)
@@ -113,7 +157,7 @@ impl super::AppState {
             .is_some_and(WriteTracker::has_pending)
     }
 
-    pub(super) fn begin_device_write<T: 'static>(&mut self, key: &super::DeviceKey) -> WriteId {
+    pub(super) fn begin_device_write<T: 'static>(&mut self, key: &super::ConfigKey) -> WriteId {
         self.devices
             .sessions
             .entry(key.clone())
@@ -124,21 +168,27 @@ impl super::AppState {
             .begin(())
     }
 
-    pub(super) fn finish_device_write<T: 'static>(
+    pub(super) fn finish_device_write<T: crate::services::device_reads::DeviceSetting>(
         &mut self,
-        key: &super::DeviceKey,
+        key: &super::ConfigKey,
         id: WriteId,
     ) -> bool {
-        self.devices
+        let accepted = self
+            .devices
             .sessions
             .get_mut(key)
             .and_then(|session| session.writes.get_mut(&TypeId::of::<T>()))
-            .is_some_and(|writes| writes.finish_latest(id))
+            .is_some_and(|writes| writes.finish_latest(id));
+        if accepted && self.take_device_write_refresh::<T>(key) {
+            self.pointer.reads.refresh::<T>(key);
+            return false;
+        }
+        accepted
     }
 
     pub(super) fn finish_ordered_device_write<T: 'static>(
         &mut self,
-        key: &super::DeviceKey,
+        key: &super::ConfigKey,
         id: WriteId,
     ) -> Option<bool> {
         let writes = self

@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use super::{Config, ConfigError, ConfigFile, ConfigRevision, DisableKey, SmartShift};
+use super::{
+    Config, ConfigError, ConfigFile, ConfigKey, ConfigRevision, DisableKey, LinkSetting, SmartShift,
+};
 use crate::device_order::{DeviceIdentity, DeviceStableId};
 use crate::hid::{DisableKeysMask, Dpi, LightCommand, ReportRate};
 
@@ -96,12 +98,6 @@ pub enum DeviceEditError {
     /// The device has no key its settings could be saved under.
     #[error("device has no persistent configuration key")]
     NoConfigKey,
-    /// The link the device is reached on overrides the setting, so a device
-    /// default would not take effect when it reconnects.
-    #[error(
-        "this setting has a per-link override; edit it in configuration before saving a device default"
-    )]
-    LinkOverride,
     /// Below the floor a config can hold ([`SmartShift::accepts_auto_disengage`]).
     #[error("SmartShift threshold is below the supported configuration floor")]
     SmartShiftThreshold,
@@ -111,7 +107,7 @@ pub enum DeviceEditError {
 #[derive(Debug)]
 pub struct DeviceEdit {
     edit: ConfigEdit,
-    key: String,
+    key: ConfigKey,
     link: String,
 }
 
@@ -138,55 +134,49 @@ impl DeviceEdit {
         }
         Ok(Self {
             edit,
-            key: key.into_string(),
+            key: key.into(),
             link,
         })
     }
 
-    /// A device-wide DPI or SmartShift that the device's current link overrides is
-    /// refused, since the override would replace it at the next reconnect.
+    /// Update the device default, clearing the current connection's override of
+    /// the setting so the new value also survives a reconnect.
     pub fn set(&mut self, setting: DeviceSetting) -> Result<(), DeviceEditError> {
         let config = &mut self.edit.config;
-        let overrides = config
-            .devices
-            .get(&self.key)
-            .and_then(|device| device.links.get(&self.link))
-            .map(|link| &link.overrides);
-        let overridden = match setting {
-            DeviceSetting::Dpi(_) => overrides.is_some_and(|overrides| overrides.dpi.is_some()),
-            DeviceSetting::SmartShift(_) => {
-                overrides.is_some_and(|overrides| overrides.smartshift.is_some())
-            }
-            DeviceSetting::Enabled(_)
-            | DeviceSetting::FnLock(_)
-            | DeviceSetting::KeepOsLayout(_)
-            | DeviceSetting::ReportRate(_)
-            | DeviceSetting::DisabledKeys(_)
-            | DeviceSetting::Light(_) => false,
-        };
-        if overridden {
-            return Err(DeviceEditError::LinkOverride);
-        }
         let key = &self.key;
         match setting {
-            DeviceSetting::Dpi(dpi) => config.set_dpi(key, dpi),
+            DeviceSetting::Dpi(dpi) => config.edit_device(key, |device| {
+                device.set_link_setting(&self.link, LinkSetting::Dpi(Some(dpi)));
+            }),
             DeviceSetting::SmartShift(smartshift) => {
                 if !SmartShift::accepts_auto_disengage(smartshift.auto_disengage) {
                     return Err(DeviceEditError::SmartShiftThreshold);
                 }
-                config.set_smartshift(key, smartshift);
+                config.edit_device(key, |device| {
+                    device.set_link_setting(&self.link, LinkSetting::SmartShift(Some(smartshift)));
+                });
             }
-            DeviceSetting::Enabled(enabled) => config.set_device_enabled(key, enabled),
-            DeviceSetting::FnLock(fn_lock) => config.set_fn_lock(key, fn_lock),
-            DeviceSetting::KeepOsLayout(keep) => config.set_keep_os_layout(key, keep),
-            DeviceSetting::ReportRate(rate) => config.set_report_rate(key, rate),
+            DeviceSetting::Enabled(enabled) => {
+                config.edit_device(key, |device| device.enabled = enabled);
+            }
+            DeviceSetting::FnLock(fn_lock) => {
+                config.edit_device(key, |device| device.fn_lock = Some(fn_lock));
+            }
+            DeviceSetting::KeepOsLayout(keep) => {
+                config.edit_device(key, |device| device.keep_os_layout = Some(keep));
+            }
+            DeviceSetting::ReportRate(rate) => {
+                config.edit_device(key, |device| device.report_rate = Some(rate));
+            }
             DeviceSetting::DisabledKeys(mask) => {
-                config.set_disabled_keys(key, DisableKey::disabled_in(mask));
+                config.edit_device(key, |device| {
+                    device.disabled_keys = Some(DisableKey::disabled_in(mask));
+                });
             }
             DeviceSetting::Light(command) => {
-                if let Some(mut light) = config.light(key) {
+                if let Some(mut light) = config.device(key).light {
                     light.apply(command);
-                    config.set_light(key, light);
+                    config.edit_device(key, |device| device.light = Some(light));
                 }
             }
         }

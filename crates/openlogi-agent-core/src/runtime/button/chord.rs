@@ -26,9 +26,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use openlogi_core::app::AppContext;
 use openlogi_core::binding::{Action, ButtonId, ChordId};
 use openlogi_core::bindings::chords_for;
-use openlogi_core::config::Config;
+use openlogi_core::config::{Config, ConfigKey};
 use tracing::debug;
 
 use super::{
@@ -50,7 +51,7 @@ type Partners = BTreeMap<ButtonId, ChordPartner>;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChordTable {
     /// Config namespace of the chords. Two presses chord only under one.
-    scope: Arc<str>,
+    scope: Option<Arc<ConfigKey>>,
     window: Duration,
     members: BTreeMap<ButtonId, Arc<Partners>>,
 }
@@ -59,16 +60,20 @@ impl ChordTable {
     /// The chords `config_key` runs for `app`. Empty unless the device has
     /// some on this platform, and then every press skips this module entirely.
     #[must_use]
-    pub fn for_device(config: &Config, config_key: Option<&str>, app: Option<&str>) -> Self {
+    pub fn for_device(
+        config: &Config,
+        config_key: Option<&ConfigKey>,
+        app: Option<AppContext<'_>>,
+    ) -> Self {
         Self::new(
-            config_key.unwrap_or_default(),
+            config_key,
             config.app_settings.chords.window_ms.duration(),
             chords_for(config, config_key, app),
         )
     }
 
     fn new(
-        scope: &str,
+        scope: Option<&ConfigKey>,
         window: Duration,
         chords: impl IntoIterator<Item = (ChordId, Action)>,
     ) -> Self {
@@ -86,7 +91,7 @@ impl ChordTable {
             return Self::default();
         }
         Self {
-            scope: Arc::from(scope),
+            scope: scope.cloned().map(Arc::new),
             window,
             members: members
                 .into_iter()
@@ -100,7 +105,7 @@ impl ChordTable {
     pub(crate) fn member(&self, button: ButtonId) -> Option<ChordMember> {
         let partners = self.members.get(&button)?;
         Some(ChordMember {
-            scope: Arc::clone(&self.scope),
+            scope: self.scope.clone(),
             window: self.window,
             partners: Arc::clone(partners),
         })
@@ -111,7 +116,7 @@ impl ChordTable {
 /// hook callback's read lock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChordMember {
-    scope: Arc<str>,
+    scope: Option<Arc<ConfigKey>>,
     window: Duration,
     partners: Arc<Partners>,
 }

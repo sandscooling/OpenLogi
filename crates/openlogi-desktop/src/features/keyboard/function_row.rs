@@ -24,36 +24,31 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, PathBuilder, Refineable as _, Render,
-    RenderOnce, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, TextStyle, Window, canvas, div, hsla, linear_color_stop, linear_gradient, point,
-    prelude::FluentBuilder as _, px, rems, rgb, svg,
+    AnyElement, App, AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, Refineable as _, Render, RenderOnce, Role, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, TextStyle, Window, canvas,
+    div, prelude::FluentBuilder as _, px, rems, rgb, svg,
 };
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     Selectable as _, h_flex, input::InputState, scroll::ScrollableElement as _, v_flex,
 };
-use openlogi_core::binding::{
-    Action, ActionRingIcon, ButtonId, GKeyProfile, KeypadPage, WorkflowStep,
-};
+use openlogi_core::binding::{Action, ActionRingIcon, ButtonId, GKeyProfile, KeypadPage};
 use openlogi_core::config::GamingKeyMode;
 
-use super::editors::{
-    PowerUserKind, TextEditorKind, text_editor_placeholder, text_editor_seed, workflow_editor_seed,
-};
+use super::editors::{PowerUserKind, TextEditorKind, text_editor_placeholder, text_editor_seed};
 use crate::app::{glow_canvas, keyboard_glow};
 use crate::features::binding_editor::{
-    ActionOffer, PickFn, action_icon_path, action_rows_with, compact_panel, divider,
-    editor_scroll_list, editor_section,
+    ActionOffer, PickFn, WorkflowEditor, action_icon_path, action_rows_with, compact_panel,
+    divider, editor_scroll_list, editor_section,
 };
 use crate::features::mouse::geometry::asset_dimensions_for_png;
 use crate::features::profiles::profile_name;
 use crate::services::assets::{GlowGeometry, ResolvedAsset};
-use crate::state::{AppState, DeviceKey, DeviceRecord, GamingKeys, StateEvent, StateEvents};
+use crate::state::{AppState, ConfigKey, DeviceRecord, GamingKeys, StateEvent, StateEvents};
 use crate::ui::action::localized_action_label;
-use crate::ui::components::{MenuRow, control_button};
+use crate::ui::components::{LIST_FADE_H, MenuRow, control_button, list_fade, paint_leader};
 use crate::ui::theme::{
     self, ACCENT_BLUE, Palette, PressableStyle as _, SCREEN_PAD, Typography as _,
 };
@@ -89,9 +84,6 @@ const KEYS_CONTENT_W: f32 = KEYBOARD_W + INSPECTOR_W;
 const INSPECTOR_H: f32 = 540.;
 /// A shorter window scrolls the tab instead.
 const INSPECTOR_MIN_H: f32 = 240.;
-/// The list ends with as much padding, so its last row can scroll clear of the
-/// fade.
-const OVERVIEW_FADE_H: f32 = 24.;
 /// In rems.
 const OVERVIEW_ICON: f32 = 0.875;
 const OVERVIEW_ICON_GAP: f32 = 0.375;
@@ -174,15 +166,13 @@ pub(crate) enum EditorState {
     },
     Workflow {
         target: EditorTarget,
-        steps: Vec<WorkflowStep>,
+        editor: Entity<WorkflowEditor>,
     },
 }
 
 pub(crate) enum EditorTransition<'a> {
     Close,
     MarkInvalid,
-    PushWorkflowStep(WorkflowStep),
-    RemoveWorkflowStep(usize),
     CommitText {
         expected_target: &'a KeyTarget,
         raw_text: String,
@@ -193,6 +183,7 @@ pub(crate) enum EditorTransition<'a> {
     },
     CommitWorkflow {
         expected_target: &'a KeyTarget,
+        picked: Action,
     },
 }
 
@@ -227,9 +218,9 @@ pub struct FunctionRowView {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct EditScope {
-    device: Option<DeviceKey>,
+    device: Option<ConfigKey>,
     /// `None` for the device's global one.
-    profile: Option<String>,
+    profile: Option<openlogi_core::app::AppProfileKey>,
 }
 
 impl FunctionRowView {
@@ -347,7 +338,7 @@ impl FunctionRowView {
             device: state
                 .and_then(AppState::current_record)
                 .map(DeviceRecord::device_key),
-            profile: state.and_then(AppState::editing_app).map(str::to_owned),
+            profile: state.and_then(AppState::editing_app).cloned(),
         };
         if self.edit_scope != scope {
             if self.edit_scope.device != scope.device {
@@ -474,23 +465,6 @@ impl FunctionRowView {
                     EditorOutcome::Refused
                 }
             },
-            EditorTransition::PushWorkflowStep(step) => match &mut self.editor {
-                EditorState::Workflow { steps, .. } => {
-                    steps.push(step);
-                    EditorOutcome::Applied
-                }
-                EditorState::Closed
-                | EditorState::CustomShortcut { .. }
-                | EditorState::Text { .. }
-                | EditorState::Application { .. } => EditorOutcome::Refused,
-            },
-            EditorTransition::RemoveWorkflowStep(idx) => match &mut self.editor {
-                EditorState::Workflow { steps, .. } if idx < steps.len() => {
-                    steps.remove(idx);
-                    EditorOutcome::Applied
-                }
-                _ => EditorOutcome::Refused,
-            },
             EditorTransition::CommitText {
                 expected_target,
                 raw_text,
@@ -505,12 +479,15 @@ impl FunctionRowView {
                 let target = target.clone();
                 self.finish_target_commit(&target, expected_target, picked)
             }
-            EditorTransition::CommitWorkflow { expected_target } => {
-                let EditorState::Workflow { target, steps, .. } = &self.editor else {
+            EditorTransition::CommitWorkflow {
+                expected_target,
+                picked,
+            } => {
+                let EditorState::Workflow { target, .. } = &self.editor else {
                     return EditorOutcome::Refused;
                 };
-                let (target, steps) = (target.clone(), steps.clone());
-                self.finish_target_commit(&target, expected_target, Action::Workflow(steps))
+                let target = target.clone();
+                self.finish_target_commit(&target, expected_target, picked)
             }
         }
     }
@@ -568,10 +545,38 @@ impl FunctionRowView {
                 input: input(),
                 invalid: false,
             },
-            PowerUserKind::Workflow => EditorState::Workflow {
-                target,
-                steps: workflow_editor_seed(current_action.as_ref()),
-            },
+            PowerUserKind::Workflow => {
+                let view = cx.weak_entity();
+                let cancel = view.clone();
+                let expected = target.key_target.clone();
+                let editor = cx.new(|cx| {
+                    WorkflowEditor::new(
+                        current_action.as_ref(),
+                        Rc::new(move |action, _, cx| {
+                            let outcome = view.update(cx, |view, cx| {
+                                let outcome =
+                                    view.transition_editor(EditorTransition::CommitWorkflow {
+                                        expected_target: &expected,
+                                        picked: action,
+                                    });
+                                cx.notify();
+                                outcome
+                            });
+                            if let Ok(EditorOutcome::Commit { target, action }) = outcome {
+                                AppState::apply(cx, |state| {
+                                    commit_key_action(state, &target, Some(action))
+                                });
+                            }
+                        }),
+                        Rc::new(move |_, cx| {
+                            let _ = cancel.update(cx, FunctionRowView::close_editor);
+                        }),
+                        window,
+                        cx,
+                    )
+                });
+                EditorState::Workflow { target, editor }
+            }
         };
         cx.notify();
     }
@@ -671,33 +676,6 @@ impl FunctionRowView {
             EditorState::Closed | EditorState::Workflow { .. } => None,
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn workflow_draft(&self) -> &[WorkflowStep] {
-        match &self.editor {
-            EditorState::Workflow { steps, .. } => steps,
-            EditorState::Closed
-            | EditorState::CustomShortcut { .. }
-            | EditorState::Text { .. }
-            | EditorState::Application { .. } => &[],
-        }
-    }
-
-    pub(crate) fn push_workflow_step(&mut self, step: WorkflowStep, cx: &mut Context<Self>) {
-        if self.transition_editor(EditorTransition::PushWorkflowStep(step))
-            == EditorOutcome::Applied
-        {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn remove_workflow_step(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if self.transition_editor(EditorTransition::RemoveWorkflowStep(idx))
-            == EditorOutcome::Applied
-        {
-            cx.notify();
-        }
-    }
 }
 
 impl Render for FunctionRowView {
@@ -723,7 +701,7 @@ impl Render for FunctionRowView {
         let keypad_photo = matches!(surface, KeySurface::Photo(_)) && known_keypad.is_some();
         // The schematic keeps photo and keycaps on one alignment line.
         let photo = asset
-            .filter(|asset| asset.png_height > 0)
+            .filter(|asset| asset.image_size.is_some())
             .map_or((0., 0.), |asset| {
                 asset_dimensions_for_png(asset, keypad_canvas().1, 360.)
             });
@@ -950,7 +928,7 @@ fn inspector_height(overview_h: Option<f32>, room: f32) -> f32 {
 /// render (with wrist rest) is nearly twice as tall as an MX Keys render at the
 /// same width.
 fn keyboard_render_size(asset: Option<&ResolvedAsset>, viewport_h: f32, max_w: f32) -> (f32, f32) {
-    let Some(asset) = asset.filter(|a| a.png_height > 0) else {
+    let Some(asset) = asset.filter(|a| a.image_size.is_some()) else {
         let (w, h) = FALLBACK_KEYBOARD_SIZE;
         let scale = (max_w / w).min(1.);
         return (w * scale, h * scale);
@@ -1206,24 +1184,11 @@ fn key_overview(
                         .child(
                             v_flex()
                                 .children(rows)
-                                .when(overflows, |list| list.pb(px(OVERVIEW_FADE_H))),
+                                .when(overflows, |list| list.pb(px(LIST_FADE_H))),
                         ),
                 )
                 .when(overflows, |list| {
-                    list.child(
-                        div()
-                            .debug_selector(|| "key-overview-fade".into())
-                            .absolute()
-                            .bottom_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(OVERVIEW_FADE_H))
-                            .bg(linear_gradient(
-                                180.,
-                                linear_color_stop(pal.panel.opacity(0.), 0.),
-                                linear_color_stop(pal.panel, 1.),
-                            )),
-                    )
+                    list.child(list_fade(*pal).debug_selector(|| "key-overview-fade".into()))
                 })
                 .vertical_scrollbar(scroll),
         )
@@ -1558,39 +1523,15 @@ fn keyboard_leader_canvas(
         move |_bounds, _, _| (leaders, highlighted),
         move |bounds, payload, window, _app| {
             let (leaders, highlighted) = payload;
-            paint_keyboard_leaders(bounds, &leaders, &highlighted, window);
+            for (corners, highlighted) in leaders.iter().zip(highlighted) {
+                paint_leader(bounds.origin, corners, highlighted, window);
+            }
         },
     )
     .absolute()
     .inset_0()
     .w(px(layout.pane_w))
     .h(px(layout.pane_h))
-}
-
-fn paint_keyboard_leaders(
-    bounds: Bounds<gpui::Pixels>,
-    leaders: &[Vec<(f32, f32)>],
-    highlighted: &[bool],
-    window: &mut Window,
-) {
-    for (corners, &highlighted) in leaders.iter().zip(highlighted) {
-        let mut path = PathBuilder::stroke(if highlighted { px(2.) } else { px(1.) });
-        for (i, &(x, y)) in corners.iter().enumerate() {
-            let corner = bounds.origin + point(px(x), px(y));
-            if i == 0 {
-                path.move_to(corner);
-            } else {
-                path.line_to(corner);
-            }
-        }
-        if let Ok(path) = path.build() {
-            if highlighted {
-                window.paint_path(path, rgb(ACCENT_BLUE));
-            } else {
-                window.paint_path(path, hsla(0., 0., 0.55, 0.35));
-            }
-        }
-    }
 }
 
 fn key_target_left_px(x_frac: f32, img_w: f32, target_w: f32) -> f32 {
@@ -1883,10 +1824,10 @@ fn image_or_fallback(
     pal: &Palette,
 ) -> AnyElement {
     match img_path {
-        Some(path) if path.exists() => {
+        Some(path) => {
             crate::services::assets::ScaledImage::exact(path, img_w, img_h).into_any_element()
         }
-        Some(_) | None => div()
+        None => div()
             .w(px(img_w))
             .h(px(160.))
             .rounded_md()

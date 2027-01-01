@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{Render, TestAppContext, Window, div};
+use openlogi_core::app::AppProfileKey;
 use openlogi_core::config::UiScale;
 
 use super::*;
@@ -33,7 +34,7 @@ fn chord_view(
         let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let state = cx.new(|_| {
             AppState::new(Sources {
-                inventories: &[direct_inventory([0xa3, 0x93, 0xca, 0xe0])],
+                inventories: &[direct_inventory([0xa3, 0x93, 0xca, 0xe0].into())],
                 persistence,
                 ..Sources::in_memory(config, &resolver, commands)
             })
@@ -67,7 +68,7 @@ fn select(view: &Entity<MouseModelView>, cx: &mut VisualTestContext, button: But
 }
 
 fn open_app(cx: &mut VisualTestContext, app: Option<&str>) {
-    let app = app.map(str::to_string);
+    let app = app.map(AppProfileKey::from);
     cx.update(|window, cx| {
         AppState::apply(cx, |state| state.set_editing_app(app));
         window.draw(cx).clear(cx);
@@ -88,8 +89,10 @@ fn chords(cx: &mut VisualTestContext) -> Vec<(ChordId, Action, ChordStanding)> {
 }
 
 fn with_chord(id: ChordId, action: Action) -> Config {
-    let mut config = Config::ephemeral();
-    config.set_chord(KNOWN_MOUSE_KEY, id, Some(action));
+    let mut config = Config::default();
+    config.edit_device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY), |device| {
+        device.set_chord(id, Some(action));
+    });
     config
 }
 
@@ -97,7 +100,7 @@ fn with_chord(id: ChordId, action: Action) -> Config {
 fn adding_a_chord_saves_it_once_an_action_is_picked(cx: &mut TestAppContext) {
     let _locale = LOCALE_LOCK.lock().unwrap();
     rust_i18n::set_locale("en");
-    let (view, cx) = memory_view(cx, Config::ephemeral(), ButtonId::Back);
+    let (view, cx) = memory_view(cx, Config::default(), ButtonId::Back);
 
     click_picker_control(cx, "inspector-add-chord");
     assert!(cx.debug_bounds("inspector-chord-partner-Forward").is_some());
@@ -135,7 +138,7 @@ fn adding_a_chord_saves_it_once_an_action_is_picked(cx: &mut TestAppContext) {
 fn a_chord_can_run_a_custom_shortcut(cx: &mut TestAppContext) {
     let _locale = LOCALE_LOCK.lock().unwrap();
     rust_i18n::set_locale("en");
-    let (view, cx) = memory_view(cx, Config::ephemeral(), ButtonId::DpiToggle);
+    let (view, cx) = memory_view(cx, Config::default(), ButtonId::DpiToggle);
 
     click_picker_control(cx, "inspector-add-chord");
     click_picker_control(cx, "inspector-chord-partner-Back");
@@ -239,7 +242,7 @@ fn a_chord_added_in_an_app_profile_stays_in_it(cx: &mut TestAppContext) {
     let _locale = LOCALE_LOCK.lock().unwrap();
     rust_i18n::set_locale("en");
     let id = chord("Back+Forward");
-    let (view, cx) = memory_view(cx, Config::ephemeral(), ButtonId::Back);
+    let (view, cx) = memory_view(cx, Config::default(), ButtonId::Back);
     open_app(cx, Some(SAFARI));
 
     click_picker_control(cx, "inspector-add-chord");
@@ -322,7 +325,7 @@ fn a_gesture_button_edits_chords_like_any_other(cx: &mut TestAppContext) {
     let _locale = LOCALE_LOCK.lock().unwrap();
     rust_i18n::set_locale("en");
     let id = chord("DpiToggle+GestureButton");
-    let (view, cx) = memory_view(cx, Config::ephemeral(), ButtonId::GestureButton);
+    let (view, cx) = memory_view(cx, Config::default(), ButtonId::GestureButton);
     assert!(in_gesture_mode(cx, ButtonId::GestureButton));
 
     click_picker_control(cx, "inspector-add-chord");
@@ -385,7 +388,7 @@ fn the_delay_note_shows_before_a_chord_is_saved(cx: &mut TestAppContext) {
     rust_i18n::set_locale("en");
     let shown =
         |cx: &mut VisualTestContext| cx.debug_bounds("inspector-chord-note-delay").is_some();
-    let (view, cx) = memory_view(cx, Config::ephemeral(), ButtonId::GestureButton);
+    let (view, cx) = memory_view(cx, Config::default(), ButtonId::GestureButton);
     assert!(!shown(cx), "no chord, nothing to accept");
 
     click_picker_control(cx, "inspector-add-chord");
@@ -405,11 +408,9 @@ fn a_native_buttons_chord_claims_nothing_but_the_delay(cx: &mut TestAppContext) 
     let _locale = LOCALE_LOCK.lock().unwrap();
     rust_i18n::set_locale("en");
     let mut config = with_chord(chord("Back+Forward"), Action::Copy);
-    config.set_chord(
-        KNOWN_MOUSE_KEY,
-        chord("MiddleClick+GestureButton"),
-        Some(Action::Paste),
-    );
+    config.edit_device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY), |device| {
+        device.set_chord(chord("MiddleClick+GestureButton"), Some(Action::Paste));
+    });
     let (view, cx) = memory_view(cx, config, ButtonId::Back);
     for button in [ButtonId::Back, ButtonId::Forward, ButtonId::MiddleClick] {
         select(&view, cx, button);
@@ -429,11 +430,9 @@ fn a_chord_that_cannot_run_says_so(cx: &mut TestAppContext) {
     let _locale = LOCALE_LOCK.lock().unwrap();
     rust_i18n::set_locale("en");
     let mut config = with_chord(chord("Back+Forward"), Action::Copy);
-    config.set_chord(
-        KNOWN_MOUSE_KEY,
-        chord("DpiToggle+GestureButton"),
-        Some(Action::Paste),
-    );
+    config.edit_device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY), |device| {
+        device.set_chord(chord("DpiToggle+GestureButton"), Some(Action::Paste));
+    });
     config.app_settings.capture_mouse_events = false;
     let (view, cx) = memory_view(cx, config, ButtonId::Back);
     assert!(
@@ -493,27 +492,20 @@ fn every_chord_row_fits_at_the_largest_scale(cx: &mut TestAppContext) {
         ("MiddleClick", Action::Paste),
     ] {
         let id = chord(&format!("Back+{partner}"));
-        config.set_chord(KNOWN_MOUSE_KEY, id, Some(action));
+        config.edit_device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY), |device| {
+            device.set_chord(id, Some(action));
+        });
     }
-    let long_name = "com.example.An-Application-With-A-Very-Long-Name-Indeed".to_string();
-    config.set_per_app_chord(
-        KNOWN_MOUSE_KEY,
-        &long_name,
-        chord("Back+Forward"),
-        Some(Action::None),
-    );
-    config.set_per_app_chord(
-        KNOWN_MOUSE_KEY,
-        &long_name,
-        chord("Back+MiddleClick"),
-        Some(Action::Undo),
-    );
-    config.set_per_app_chord(
-        KNOWN_MOUSE_KEY,
-        &long_name,
-        chord("Back+WheelTiltLeft"),
-        Some(Action::Redo),
-    );
+    let long_name = AppProfileKey::from("com.example.An-Application-With-A-Very-Long-Name-Indeed");
+    config.edit_device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY), |device| {
+        device.set_per_app_chord(&long_name, chord("Back+Forward"), Some(Action::None));
+    });
+    config.edit_device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY), |device| {
+        device.set_per_app_chord(&long_name, chord("Back+MiddleClick"), Some(Action::Undo));
+    });
+    config.edit_device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY), |device| {
+        device.set_per_app_chord(&long_name, chord("Back+WheelTiltLeft"), Some(Action::Redo));
+    });
     config.app_settings.capture_mouse_events = false;
     let (view, cx) = memory_view(cx, config, ButtonId::Back);
     cx.update(|window, _| window.set_rem_size(crate::ui::theme::rem_size(UiScale::ExtraLarge)));
@@ -604,7 +596,7 @@ fn a_failed_save_keeps_the_stored_chords(cx: &mut TestAppContext) {
 fn the_button_picker_and_the_chord_pickers_replace_each_other(cx: &mut TestAppContext) {
     let _locale = LOCALE_LOCK.lock().unwrap();
     rust_i18n::set_locale("en");
-    let (view, cx) = memory_view(cx, Config::ephemeral(), ButtonId::Back);
+    let (view, cx) = memory_view(cx, Config::default(), ButtonId::Back);
 
     click_picker_control(cx, "inspector-add-chord");
     click_picker_control(cx, "inspector-current-action");
@@ -646,8 +638,10 @@ fn a_chord_only_app_profile_is_listed_badged_and_removed(cx: &mut TestAppContext
     let _locale = LOCALE_LOCK.lock().unwrap();
     rust_i18n::set_locale("en");
     let id = chord("Back+Forward");
-    let mut config = Config::ephemeral();
-    config.set_per_app_chord(KNOWN_MOUSE_KEY, SAFARI, id, Some(Action::Copy));
+    let mut config = Config::default();
+    config.edit_device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY), |device| {
+        device.set_per_app_chord(&SAFARI.into(), id, Some(Action::Copy));
+    });
     let (view, cx) = memory_view(cx, config, ButtonId::Back);
     let summary = |state: &AppState| {
         crate::features::profiles::app_profile_summary(
@@ -675,8 +669,9 @@ fn a_chord_only_app_profile_is_listed_badged_and_removed(cx: &mut TestAppContext
 
     cx.update(|window, cx| {
         let state = AppState::try_read(cx).unwrap();
-        assert_eq!(state.editing_app(), Some(SAFARI), "the tab opens it");
-        assert_eq!(state.app_profiles().collect::<Vec<_>>(), [(SAFARI, 1)]);
+        let safari = AppProfileKey::from(SAFARI);
+        assert_eq!(state.editing_app(), Some(&safari), "the tab opens it");
+        assert_eq!(state.app_profiles().collect::<Vec<_>>(), [(&safari, 1)]);
         assert_eq!(
             summary(state),
             tr!("profiles.app_profile_chord_only", app => SAFARI)
@@ -687,7 +682,7 @@ fn a_chord_only_app_profile_is_listed_badged_and_removed(cx: &mut TestAppContext
 
     cx.update(|_, cx| {
         let safari = openlogi_core::app::ForegroundApp {
-            id: SAFARI.to_string(),
+            id: SAFARI.into(),
             display_name: "Safari".to_string(),
         };
         AppState::apply(cx, |state| {
@@ -702,7 +697,7 @@ fn a_chord_only_app_profile_is_listed_badged_and_removed(cx: &mut TestAppContext
         );
 
         AppState::apply(cx, |state| {
-            state.remove_all_app_profiles(&DeviceKey::from(KNOWN_MOUSE_KEY), SAFARI)
+            state.remove_all_app_profiles(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY), &SAFARI.into())
         });
         let state = AppState::try_read(cx).unwrap();
         assert_eq!(state.editing_app(), None);

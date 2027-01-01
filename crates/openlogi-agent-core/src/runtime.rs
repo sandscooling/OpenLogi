@@ -15,7 +15,10 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
+use openlogi_core::app::ProcessId;
 use openlogi_core::binding::{Action, Binding, ButtonId, Effect};
+use openlogi_core::config::{ConfigKey, FunctionKey};
+use openlogi_core::hid::HostSlot;
 use tracing::{debug, info, warn};
 
 pub use self::button::ChordTable;
@@ -101,14 +104,14 @@ pub enum ActionRequest {
     /// Open the Actions Ring ([`Action::ShowActionsRing`]).
     ShowActionsRing {
         /// The pressing device.
-        device_key: Option<String>,
+        device_key: Option<ConfigKey>,
     },
     /// A button whose press opened the Actions Ring was released.
     ActionsRingTriggerReleased,
     /// Turn the pressing keypad's binding page.
     TurnKeypadPage {
         /// The pressing device.
-        device_key: Option<String>,
+        device_key: Option<ConfigKey>,
         /// Which way.
         turn: PageTurn,
     },
@@ -116,9 +119,9 @@ pub enum ActionRequest {
     /// ([`Action::easy_switch_host`]).
     SwitchHost {
         /// The pressing device.
-        device_key: Option<String>,
+        device_key: Option<ConfigKey>,
         /// Zero-based.
-        slot: u8,
+        slot: HostSlot,
     },
     /// The mouse broadcasts nothing for a host write, so the agent announces it
     /// and clients read the mouse's settings again instead of showing what they
@@ -133,7 +136,7 @@ pub enum ActionRequest {
 /// dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActionDispatchTarget {
-    SafariProcess(i32),
+    SafariProcess(ProcessId),
     /// The ordinary browser-navigation shortcut, outside Safari.
     Keyboard,
     /// Validated off the tap before output. Keystrokes from a binding that the
@@ -144,7 +147,7 @@ pub(crate) enum ActionDispatchTarget {
     Pointer {
         target: openlogi_hook::PointerTarget,
         focus: FocusBinding,
-        fallback_safari_pid: Option<i32>,
+        fallback_safari_pid: Option<ProcessId>,
     },
 }
 
@@ -155,7 +158,7 @@ impl ActionDispatchTarget {
 
     fn for_pointer(
         press: Option<PointerPress>,
-        capture_safari_pid: impl FnOnce() -> Option<i32>,
+        capture_safari_pid: impl FnOnce() -> Option<ProcessId>,
     ) -> Self {
         let safari_pid = press
             .is_none_or(|press| {
@@ -248,8 +251,8 @@ struct ActionExecutor {
 /// The ring is drawn by OpenLogi at the cursor and acts on no window, so no
 /// pointer target gates it. A keypad page turn acts on the keypad alone, so no
 /// window gates it either.
-fn agent_request(action: &Action, device_key: Option<&str>) -> Option<ActionRequest> {
-    let device_key = device_key.map(str::to_owned);
+fn agent_request(action: &Action, device_key: Option<&ConfigKey>) -> Option<ActionRequest> {
+    let device_key = device_key.cloned();
     match action {
         Action::ShowActionsRing => Some(ActionRequest::ShowActionsRing { device_key }),
         Action::PreviousKeypadPage => Some(ActionRequest::TurnKeypadPage {
@@ -267,12 +270,12 @@ fn agent_request(action: &Action, device_key: Option<&str>) -> Option<ActionRequ
 }
 
 impl ActionExecutor {
-    fn dispatch(&self, action: &Action, device_key: Option<&str>) {
+    fn dispatch(&self, action: &Action, device_key: Option<&ConfigKey>) {
         self.dispatch_to(action, device_key, ActionDispatchTarget::capture());
     }
 
     /// `false` when that device is not an online mouse that `press` acts on.
-    fn toggle_precision_mode(&self, device_key: Option<&str>, press: PrecisionPress) -> bool {
+    fn toggle_precision_mode(&self, device_key: Option<&ConfigKey>, press: PrecisionPress) -> bool {
         let Some((on, write)) = self.pointer_speeds.toggle_precision(device_key, press) else {
             return false;
         };
@@ -360,7 +363,7 @@ impl ActionExecutor {
 
     /// Host mode may have loaded the stored profile's DPI: write the saved one
     /// again, as a reconnect does.
-    fn host_mode_entered(&self, device_key: &str) {
+    fn host_mode_entered(&self, device_key: &ConfigKey) {
         let Some(write) = self.pointer_speeds.host_mode_write(device_key) else {
             return;
         };
@@ -375,7 +378,7 @@ impl ActionExecutor {
 
     fn pick_preset(
         &self,
-        device_key: Option<&str>,
+        device_key: Option<&ConfigKey>,
         pick: impl FnOnce(&mut DpiCycleState) -> Option<(Dpi, DeviceRoute)>,
     ) -> Option<(Dpi, DeviceRoute)> {
         match self.dpi_cycle.write() {
@@ -393,11 +396,11 @@ impl ActionExecutor {
     /// step, so the plain step runs.
     fn step_dpi_from_reading(
         &self,
-        device_key: Option<&str>,
+        device_key: Option<&ConfigKey>,
         step: fn(&mut DpiCycleState, Dpi) -> Option<(Dpi, DeviceRoute)>,
     ) -> bool {
         let unknown = self.dpi_cycle.read().ok().and_then(|cycles| {
-            let key = device_key.or(cycles.selected.as_deref())?;
+            let key = device_key.or(cycles.selected.as_ref())?;
             let state = cycles.by_key.get(key)?;
             (state.current.is_none() && state.has_presets())
                 .then(|| (key.to_owned(), state.target.clone()))
@@ -436,7 +439,12 @@ impl ActionExecutor {
         true
     }
 
-    fn dispatch_to(&self, action: &Action, device_key: Option<&str>, target: ActionDispatchTarget) {
+    fn dispatch_to(
+        &self,
+        action: &Action,
+        device_key: Option<&ConfigKey>,
+        target: ActionDispatchTarget,
+    ) {
         if let Some(request) = agent_request(action, device_key) {
             if self.requests.send(request).is_err() {
                 warn!(action = %action.label(), "agent runtime unavailable — request ignored");
@@ -548,8 +556,8 @@ fn log_bound_action(control: &PressControl, action: &Action) {
         PressControl::Button(button) => {
             info!(button = %button, action = %action.label(), "button → executing bound action");
         }
-        PressControl::Key(keycode) => {
-            info!(keycode, action = %action.label(), "key → executing bound action");
+        PressControl::Key(key) => {
+            info!(keycode = key.keycode(), action = %action.label(), "key → executing bound action");
         }
         PressControl::Chord(chord) => {
             info!(%chord, action = %action.label(), "chord → executing bound action");
@@ -568,7 +576,7 @@ struct HeldDpiShifts {
 
 struct HeldDpiShift {
     presses: usize,
-    key: String,
+    key: ConfigKey,
     route: DeviceRoute,
     before: DpiBeforeShift,
     /// The restore the shift's own write carries, from ending precision mode.
@@ -577,12 +585,21 @@ struct HeldDpiShift {
 
 impl HeldDpiShift {
     fn restore_to(&self, cycles: &DpiCycles) -> Option<Dpi> {
-        cycles.current(&self.key).or_else(|| self.before.get())
+        let dpi = cycles.current(&self.key).or_else(|| self.before.get());
+        if let Some(dpi) = dpi {
+            self.before.set(dpi);
+        }
+        dpi
     }
 }
 
 impl HeldDpiShifts {
-    fn start(&mut self, executor: &ActionExecutor, press: &PressToken, device_key: Option<&str>) {
+    fn start(
+        &mut self,
+        executor: &ActionExecutor,
+        press: &PressToken,
+        device_key: Option<&ConfigKey>,
+    ) {
         if self.by_press.contains_key(press) {
             return;
         }
@@ -606,10 +623,15 @@ impl HeldDpiShifts {
         let own_restore = write.precision.restore().cloned();
         // The DPI the shift starts from stays its fallback: a rejected panel
         // write during the hold clears `current`.
-        if let Some(dpi) = current {
+        let read_before = if let Some(dpi) = current {
             before.set(dpi);
-        }
-        executor.write_speed_reading(write, current.is_none().then(|| before.clone()));
+            None
+        } else {
+            write
+                .precision
+                .before_shift(&executor.pointer_speeds, before.clone())
+        };
+        executor.write_speed_reading(write, read_before);
         self.by_device.insert(
             device,
             HeldDpiShift {
@@ -642,6 +664,7 @@ impl HeldDpiShifts {
             &held.key,
             &held.route,
             held.own_restore.as_ref(),
+            held.before.clone(),
         )
         else {
             // Precision mode sets the DPI now, so the reading is stale.
@@ -735,8 +758,8 @@ impl ButtonEventHandler {
                         PressControl::Button(button) => {
                             info!(button = %button, ?reason, "button lifecycle canceled");
                         }
-                        PressControl::Key(keycode) => {
-                            info!(keycode, ?reason, "key lifecycle canceled");
+                        PressControl::Key(key) => {
+                            info!(keycode = key.keycode(), ?reason, "key lifecycle canceled");
                         }
                         PressControl::Chord(chord) => {
                             info!(%chord, ?reason, "chord lifecycle canceled");
@@ -751,7 +774,7 @@ impl ButtonEventHandler {
         &mut self,
         press: &PressToken,
         action: &Action,
-        device_key: Option<&str>,
+        device_key: Option<&ConfigKey>,
         target: ActionDispatchTarget,
     ) {
         if holds_output(action) && target.resolve(action).is_none() {
@@ -821,25 +844,30 @@ impl ActionRuntime {
 }
 
 impl ActionDispatcher {
-    pub(crate) fn host_mode_entered(&self, device_key: &str) {
+    pub(crate) fn host_mode_entered(&self, device_key: &ConfigKey) {
         self.executor.host_mode_entered(device_key);
     }
 
-    /// The DPI config or an action last set. Precision mode and a held DPI
-    /// shift lower it without a change here.
-    pub(crate) fn known_dpi(&self, device_key: &str) -> Option<Dpi> {
-        self.executor.dpi_cycle.read().ok()?.current(device_key)
+    /// `None` when no DPI write has reached the mouse since it connected.
+    pub(crate) fn sensor_dpi(&self, device_key: &ConfigKey) -> Option<Dpi> {
+        let route = self
+            .executor
+            .dpi_cycle
+            .read()
+            .ok()?
+            .target_for(Some(device_key))?;
+        self.executor.access.sensor_dpis.get(&route)
     }
 
     /// Does not block the input callback.
-    pub fn dispatch(&self, action: &Action, device_key: Option<&str>) {
+    pub fn dispatch(&self, action: &Action, device_key: Option<&ConfigKey>) {
         self.executor.dispatch(action, device_key);
     }
 
     pub(crate) fn dispatch_pointer_action(
         &self,
         action: &Action,
-        device_key: Option<&str>,
+        device_key: Option<&ConfigKey>,
         pointer: Option<PointerPress>,
     ) {
         self.executor.dispatch_to(
@@ -871,17 +899,17 @@ impl ActionDispatcher {
 
     pub(crate) fn try_hook_key_down(
         &self,
-        keycode: u16,
+        key: FunctionKey,
         action: &Action,
         target: ActionDispatchTarget,
     ) -> bool {
         self.buttons
-            .try_hook_key_down(keycode, action, target)
+            .try_hook_key_down(key, action, target)
             .is_some()
     }
 
-    pub(crate) fn try_hook_key_up(&self, keycode: u16) -> bool {
-        self.buttons.try_hook_key_up(keycode)
+    pub(crate) fn try_hook_key_up(&self, key: FunctionKey) -> bool {
+        self.buttons.try_hook_key_up(key)
     }
 
     pub(crate) fn try_dispatch_while_pressed(&self, press: &PressToken, action: &Action) -> bool {
@@ -1060,14 +1088,14 @@ fn browser_nav_debounce_begin(action: &Action) -> Option<BrowserNavDebounceReser
 fn dispatch_browser_navigation(
     action: &Action,
     target: ActionDispatchTarget,
-    ax_navigate: impl FnOnce(i32, bool) -> bool,
+    ax_navigate: impl FnOnce(ProcessId, bool) -> bool,
     keyboard: impl FnOnce(),
 ) -> bool {
     match target {
         ActionDispatchTarget::SafariProcess(pid) => {
             let navigated = ax_navigate(pid, matches!(action, Action::BrowserForward));
             if !navigated {
-                info!(pid, action = %action.label(), "captured Safari navigation unavailable — keyboard fallback suppressed");
+                info!(%pid, action = %action.label(), "captured Safari navigation unavailable — keyboard fallback suppressed");
             }
             navigated
         }
@@ -1098,11 +1126,8 @@ mod tests {
             dpi_cycle: Arc::default(),
             pointer_speeds,
             access: DeviceAccess {
-                channel: openlogi_hid::CaptureChannelSlot::default(),
-                registry: openlogi_hid::ChannelRegistry::default(),
-                receiver_access: crate::receiver_access::ReceiverAccess::default(),
                 device_io,
-                transport_turns: crate::hardware::TransportTurns::default(),
+                ..crate::test_support::device_access()
             },
             requests,
         }
@@ -1117,9 +1142,9 @@ mod tests {
         pointer_speeds.publish(
             None,
             [crate::pointer_speed::SpeedMouse {
-                key: "ergo".to_string(),
+                key: ConfigKey::legacy_model("ergo"),
                 route: openlogi_core::hid::DeviceRoute::Unifying {
-                    receiver_uid: "UNIFYING".to_string(),
+                    receiver_uid: "UNIFYING".into(),
                     slot: 1,
                 },
                 saved: crate::pointer_speed::SavedSpeed::Scaled(None),
@@ -1127,13 +1152,22 @@ mod tests {
         );
         let executor = executor_with(pointer_speeds.clone());
 
-        executor.dispatch(&Action::CycleDpiPresets, Some("ergo"));
-        assert!(pointer_speeds.precision("ergo"));
-        executor.dispatch(&Action::CycleDpiPresets, Some("ergo"));
-        assert!(!pointer_speeds.precision("ergo"));
+        executor.dispatch(
+            &Action::CycleDpiPresets,
+            Some(&ConfigKey::legacy_model("ergo")),
+        );
+        assert!(pointer_speeds.precision(&ConfigKey::legacy_model("ergo")));
+        executor.dispatch(
+            &Action::CycleDpiPresets,
+            Some(&ConfigKey::legacy_model("ergo")),
+        );
+        assert!(!pointer_speeds.precision(&ConfigKey::legacy_model("ergo")));
 
-        executor.dispatch(&Action::CycleDpiPresets, Some("master"));
-        assert!(!pointer_speeds.precision("master"));
+        executor.dispatch(
+            &Action::CycleDpiPresets,
+            Some(&ConfigKey::legacy_model("master")),
+        );
+        assert!(!pointer_speeds.precision(&ConfigKey::legacy_model("master")));
     }
 
     /// An older panel or a hand edit can save presets for a scaled mouse, which
@@ -1141,14 +1175,14 @@ mod tests {
     #[test]
     fn cycle_dpi_presets_prefers_precision_mode_over_saved_presets() {
         let route = openlogi_core::hid::DeviceRoute::Unifying {
-            receiver_uid: "UNIFYING".to_string(),
+            receiver_uid: "UNIFYING".into(),
             slot: 1,
         };
         let pointer_speeds = Arc::new(PointerSpeeds::default());
         pointer_speeds.publish(
             None,
             [crate::pointer_speed::SpeedMouse {
-                key: "ergo".to_string(),
+                key: ConfigKey::legacy_model("ergo"),
                 route: route.clone(),
                 saved: crate::pointer_speed::SavedSpeed::Scaled(None),
             }],
@@ -1156,7 +1190,7 @@ mod tests {
         let mut executor = executor_with(pointer_speeds.clone());
         let mut cycles = DpiCycles::default();
         cycles.by_key.insert(
-            "ergo".to_string(),
+            ConfigKey::legacy_model("ergo"),
             DpiCycleState::new(
                 vec![
                     openlogi_core::hid::Dpi::new(800),
@@ -1167,9 +1201,12 @@ mod tests {
         );
         executor.dpi_cycle = Arc::new(RwLock::new(cycles));
 
-        executor.dispatch(&Action::CycleDpiPresets, Some("ergo"));
+        executor.dispatch(
+            &Action::CycleDpiPresets,
+            Some(&ConfigKey::legacy_model("ergo")),
+        );
 
-        assert!(pointer_speeds.precision("ergo"));
+        assert!(pointer_speeds.precision(&ConfigKey::legacy_model("ergo")));
         let cycles = executor.dpi_cycle.read().expect("dpi_cycle lock");
         assert_eq!(
             cycles.by_key["ergo"].index(),
@@ -1183,14 +1220,14 @@ mod tests {
     #[test]
     fn a_dpi_mouse_cycles_its_presets_and_a_preset_ends_precision_mode() {
         let route = openlogi_core::hid::DeviceRoute::Unifying {
-            receiver_uid: "UNIFYING".to_string(),
+            receiver_uid: "UNIFYING".into(),
             slot: 2,
         };
         let pointer_speeds = Arc::new(PointerSpeeds::default());
         pointer_speeds.publish(
             None,
             [crate::pointer_speed::SpeedMouse {
-                key: "master".to_string(),
+                key: ConfigKey::legacy_model("master"),
                 route: route.clone(),
                 saved: crate::pointer_speed::SavedSpeed::Dpi(None),
             }],
@@ -1198,7 +1235,7 @@ mod tests {
         let mut executor = executor_with(pointer_speeds.clone());
         let mut cycles = DpiCycles::default();
         cycles.by_key.insert(
-            "master".to_string(),
+            ConfigKey::legacy_model("master"),
             DpiCycleState::new(
                 vec![
                     openlogi_core::hid::Dpi::new(800),
@@ -1209,14 +1246,20 @@ mod tests {
         );
         executor.dpi_cycle = Arc::new(RwLock::new(cycles));
 
-        executor.dispatch(&Action::TogglePrecisionMode, Some("master"));
-        assert!(pointer_speeds.precision("master"));
+        executor.dispatch(
+            &Action::TogglePrecisionMode,
+            Some(&ConfigKey::legacy_model("master")),
+        );
+        assert!(pointer_speeds.precision(&ConfigKey::legacy_model("master")));
 
-        executor.dispatch(&Action::CycleDpiPresets, Some("master"));
-        assert!(!pointer_speeds.precision("master"));
+        executor.dispatch(
+            &Action::CycleDpiPresets,
+            Some(&ConfigKey::legacy_model("master")),
+        );
+        assert!(!pointer_speeds.precision(&ConfigKey::legacy_model("master")));
         // No mouse answers in this test, so the preset write never lands
         // and the restore stays owed.
-        assert!(pointer_speeds.restore_pending("master"));
+        assert!(pointer_speeds.restore_pending(&ConfigKey::legacy_model("master")));
         let cycles = executor.dpi_cycle.read().expect("dpi_cycle lock");
         assert_eq!(
             cycles.by_key["master"].index(),
@@ -1236,18 +1279,15 @@ mod tests {
             dpi_cycle: Arc::default(),
             pointer_speeds: Arc::default(),
             access: DeviceAccess {
-                channel: openlogi_hid::CaptureChannelSlot::default(),
-                registry: openlogi_hid::ChannelRegistry::default(),
-                receiver_access: crate::receiver_access::ReceiverAccess::default(),
                 device_io,
-                transport_turns: crate::hardware::TransportTurns::default(),
+                ..crate::test_support::device_access()
             },
             requests,
         };
 
         executor.dispatch_to(
             &Action::ShowActionsRing,
-            Some("mouse"),
+            Some(&ConfigKey::legacy_model("mouse")),
             ActionDispatchTarget::for_pointer(
                 Some(PointerPress::distinct(
                     openlogi_hook::PointerTarget::Unavailable,
@@ -1259,7 +1299,7 @@ mod tests {
         assert_eq!(
             ring_rx.try_recv(),
             Ok(ActionRequest::ShowActionsRing {
-                device_key: Some("mouse".to_owned())
+                device_key: Some(ConfigKey::legacy_model("mouse"))
             })
         );
     }
@@ -1272,11 +1312,8 @@ mod tests {
             Arc::default(),
             Arc::default(),
             DeviceAccess {
-                channel: openlogi_hid::CaptureChannelSlot::default(),
-                registry: openlogi_hid::ChannelRegistry::default(),
-                receiver_access: crate::receiver_access::ReceiverAccess::default(),
                 device_io,
-                transport_turns: crate::hardware::TransportTurns::default(),
+                ..crate::test_support::device_access()
             },
             requests,
         )
@@ -1318,13 +1355,13 @@ mod tests {
         }
         let mut config = openlogi_core::config::Config::default();
         config.app_settings.capture_mouse_events = true;
-        config
-            .devices
-            .entry("mouse".into())
-            .or_default()
-            .chords
-            .insert("Back+Forward".parse().expect("valid chord"), Action::Copy);
-        let member = ChordTable::for_device(&config, Some("mouse"), None)
+        config.edit_device(&ConfigKey::legacy_model("mouse"), |device| {
+            device.set_chord(
+                "Back+Forward".parse().expect("valid chord"),
+                Some(Action::Copy),
+            );
+        });
+        let member = ChordTable::for_device(&config, Some(&ConfigKey::legacy_model("mouse")), None)
             .member(ButtonId::Back)
             .expect("Back is a chord member");
         let (_signal, device_io) = openlogi_hid::device_io_channel();
@@ -1333,11 +1370,8 @@ mod tests {
             Arc::default(),
             Arc::default(),
             DeviceAccess {
-                channel: openlogi_hid::CaptureChannelSlot::default(),
-                registry: openlogi_hid::ChannelRegistry::default(),
-                receiver_access: crate::receiver_access::ReceiverAccess::default(),
                 device_io,
-                transport_turns: crate::hardware::TransportTurns::default(),
+                ..crate::test_support::device_access()
             },
             requests,
         )
@@ -1384,11 +1418,8 @@ mod tests {
             dpi_cycle: Arc::default(),
             pointer_speeds: Arc::default(),
             access: DeviceAccess {
-                channel: openlogi_hid::CaptureChannelSlot::default(),
-                registry: openlogi_hid::ChannelRegistry::default(),
-                receiver_access: crate::receiver_access::ReceiverAccess::default(),
                 device_io,
-                transport_turns: crate::hardware::TransportTurns::default(),
+                ..crate::test_support::device_access()
             },
             requests,
         };
@@ -1401,14 +1432,22 @@ mod tests {
             )
         };
 
-        executor.dispatch_to(&Action::NextKeypadPage, Some("keypad"), unavailable());
-        executor.dispatch_to(&Action::PreviousKeypadPage, Some("keypad"), unavailable());
+        executor.dispatch_to(
+            &Action::NextKeypadPage,
+            Some(&ConfigKey::legacy_model("keypad")),
+            unavailable(),
+        );
+        executor.dispatch_to(
+            &Action::PreviousKeypadPage,
+            Some(&ConfigKey::legacy_model("keypad")),
+            unavailable(),
+        );
 
         for turn in [PageTurn::Next, PageTurn::Previous] {
             assert_eq!(
                 received.try_recv(),
                 Ok(ActionRequest::TurnKeypadPage {
-                    device_key: Some("keypad".to_owned()),
+                    device_key: Some(ConfigKey::legacy_model("keypad")),
                     turn,
                 })
             );
@@ -1527,7 +1566,9 @@ mod tests {
             },
         );
         state.current = current;
-        cycles.by_key.insert("mouse".into(), state);
+        cycles
+            .by_key
+            .insert(ConfigKey::legacy_model("mouse"), state);
         let mut executor = executor_with(Arc::default());
         executor.dpi_cycle = Arc::new(RwLock::new(cycles));
         executor
@@ -1570,7 +1611,10 @@ mod tests {
             let (executor, mut received, route) =
                 answered_dpi_executor(Some(Dpi::new(400)), move || accept).await;
 
-            executor.dispatch(&Action::CycleDpiPresets, Some("mouse"));
+            executor.dispatch(
+                &Action::CycleDpiPresets,
+                Some(&ConfigKey::legacy_model("mouse")),
+            );
 
             assert_eq!(
                 next_request(&mut received).await,
@@ -1584,7 +1628,10 @@ mod tests {
     async fn a_dpi_step_from_the_mouse_reading_is_announced() {
         let (executor, mut received, route) = answered_dpi_executor(None, || true).await;
 
-        executor.dispatch(&Action::NextDpiPreset, Some("mouse"));
+        executor.dispatch(
+            &Action::NextDpiPreset,
+            Some(&ConfigKey::legacy_model("mouse")),
+        );
 
         assert_eq!(
             next_request(&mut received).await,
@@ -1604,13 +1651,13 @@ mod tests {
             .await;
             // The mouse lists only 800 and 1600, so the shift goes to 800.
             executor.dpi_cycle.write().unwrap().by_key.insert(
-                "mouse".into(),
+                ConfigKey::legacy_model("mouse"),
                 DpiCycleState::new(vec![Dpi::new(800), Dpi::new(1600)], route.clone()),
             );
             let press = PressToken::hook_for_test(1, ButtonId::G6);
             let mut held = HeldDpiShifts::default();
 
-            held.start(&executor, &press, Some("mouse"));
+            held.start(&executor, &press, Some(&ConfigKey::legacy_model("mouse")));
             assert_eq!(
                 next_request(&mut received).await,
                 ActionRequest::SettingsWritten {
@@ -1631,15 +1678,250 @@ mod tests {
         }
     }
 
+    fn publish_speed_mouse(executor: &ActionExecutor, route: &DeviceRoute) {
+        executor.pointer_speeds.publish(
+            None,
+            [crate::pointer_speed::SpeedMouse {
+                key: ConfigKey::legacy_model("mouse"),
+                route: route.clone(),
+                saved: crate::pointer_speed::SavedSpeed::Dpi(Some(Dpi::new(1600))),
+            }],
+        );
+    }
+
+    /// Neither changes the DPI that config or an action last chose.
+    #[tokio::test]
+    async fn precision_mode_and_a_held_dpi_shift_change_the_sensor_dpi() {
+        let (executor, mut received, route) = answered_dpi_executor(None, || true).await;
+        let key = ConfigKey::legacy_model("mouse");
+        // The mouse lists only 800 and 1600.
+        let mut state = DpiCycleState::new(vec![Dpi::new(800), Dpi::new(1600)], route.clone());
+        state.reapplied(Dpi::new(1600));
+        executor
+            .dpi_cycle
+            .write()
+            .unwrap()
+            .by_key
+            .insert(key.clone(), state);
+        publish_speed_mouse(&executor, &route);
+        let sensor = |executor: &ActionExecutor| executor.access.sensor_dpis.get(&route);
+
+        for expected in [800, 1600] {
+            executor.dispatch(&Action::TogglePrecisionMode, Some(&key));
+            next_request(&mut received).await;
+            assert_eq!(sensor(&executor), Some(Dpi::new(expected)), "precision");
+        }
+
+        let press = PressToken::hook_for_test(1, ButtonId::G6);
+        let mut held = HeldDpiShifts::default();
+        held.start(&executor, &press, Some(&key));
+        next_request(&mut received).await;
+        assert_eq!(sensor(&executor), Some(Dpi::new(800)), "shift held");
+        held.end(&executor, &press);
+        next_request(&mut received).await;
+        assert_eq!(sensor(&executor), Some(Dpi::new(1600)), "shift released");
+    }
+
+    #[tokio::test]
+    async fn a_shift_from_unsaved_precision_restores_the_sensor_default() {
+        for quick in [false, true] {
+            let mut executor = dpi_shift_executor(None);
+            let key = ConfigKey::legacy_model("mouse");
+            let route = executor.dpi_cycle.read().unwrap().by_key["mouse"]
+                .target
+                .clone();
+            let mouse = crate::test_support::dpi_mouse(|| true);
+            openlogi_device::test_support::publish_scripted_channel(
+                &executor.access.registry,
+                "default-dpi",
+                route.clone(),
+                move |request| {
+                    let mut response = mouse(request)?;
+                    if request[2] == 0 && request[3] >> 4 == 0 && request[4..6] == [0x22, 0x01] {
+                        response[6] = 1;
+                    }
+                    if request[2] == 4 && request[3] >> 4 == 2 {
+                        response[7..9].copy_from_slice(&1600u16.to_be_bytes());
+                    }
+                    Some(response)
+                },
+            )
+            .await;
+            executor.pointer_speeds.publish(
+                None,
+                [crate::pointer_speed::SpeedMouse {
+                    key: key.clone(),
+                    route: route.clone(),
+                    saved: crate::pointer_speed::SavedSpeed::Dpi(None),
+                }],
+            );
+            executor.dpi_cycle.write().unwrap().by_key.insert(
+                key.clone(),
+                DpiCycleState::new(vec![Dpi::new(800), Dpi::new(1600)], route.clone()),
+            );
+            let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+            executor.requests = requests;
+            executor.dispatch(&Action::TogglePrecisionMode, Some(&key));
+            next_request(&mut received).await;
+            assert_eq!(executor.access.sensor_dpis.get(&route), Some(Dpi::new(800)));
+
+            let blocked = if quick {
+                Some(
+                    executor
+                        .access
+                        .receiver_access
+                        .acquire_exclusive(crate::receiver_access::ExclusiveAccessReason::Pairing)
+                        .await,
+                )
+            } else {
+                None
+            };
+            let press = PressToken::hook_for_test(1, ButtonId::G6);
+            let mut held = HeldDpiShifts::default();
+            held.start(&executor, &press, Some(&key));
+            if !quick {
+                next_request(&mut received).await;
+            }
+            held.end(&executor, &press);
+            drop(blocked);
+            next_request(&mut received).await;
+            assert_eq!(
+                executor.access.sensor_dpis.get(&route),
+                Some(Dpi::new(1600)),
+                "quick: {quick}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_shift_restore_is_reapplied_after_reconnection() {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&writes);
+        let (executor, mut received, route) = answered_dpi_executor(None, move || {
+            !matches!(counted.fetch_add(1, Ordering::SeqCst), 1 | 3)
+        })
+        .await;
+        let key = ConfigKey::legacy_model("mouse");
+        executor.pointer_speeds.publish(
+            None,
+            [crate::pointer_speed::SpeedMouse {
+                key: key.clone(),
+                route: route.clone(),
+                saved: crate::pointer_speed::SavedSpeed::Dpi(None),
+            }],
+        );
+        executor.dpi_cycle.write().unwrap().by_key.insert(
+            key.clone(),
+            DpiCycleState::new(vec![Dpi::new(800), Dpi::new(1600)], route.clone()),
+        );
+        executor
+            .access
+            .sensor_dpis
+            .write(
+                &executor.access.registry.lookup(&route).unwrap(),
+                openlogi_hid::DpiTarget::Value(Dpi::new(1600)),
+            )
+            .await
+            .unwrap();
+        writes.store(0, Ordering::SeqCst);
+        let press = PressToken::hook_for_test(1, ButtonId::G6);
+        let mut held = HeldDpiShifts::default();
+        for _ in 0..2 {
+            held.start(&executor, &press, Some(&key));
+            next_request(&mut received).await;
+            assert_eq!(executor.access.sensor_dpis.get(&route), Some(Dpi::new(800)));
+            held.end(&executor, &press);
+            next_request(&mut received).await;
+        }
+        executor.dpi_cycle.write().unwrap().reconnected(&key);
+        executor.access.sensor_dpis.reconnected(&route);
+        let restore = executor
+            .pointer_speeds
+            .reapply(&key, &route, crate::pointer_speed::SavedSpeed::Dpi(None))
+            .expect("the failed release still owes its restore");
+        assert_eq!(
+            restore.dpi(),
+            Some(Dpi::new(1600)),
+            "the pre-shift reading survives reconnect"
+        );
+        executor.write_speed(restore);
+        next_request(&mut received).await;
+        assert_eq!(writes.load(Ordering::SeqCst), 5);
+        assert!(!executor.pointer_speeds.restore_pending(&key));
+        assert_eq!(
+            executor.access.sensor_dpis.get(&route),
+            Some(Dpi::new(1600))
+        );
+    }
+
+    /// A lost LED reply holds the write open for seconds after the sensor changed.
+    #[tokio::test]
+    async fn the_sensor_dpi_is_known_before_the_led_answers() {
+        const LED_LOOKUP: [u8; 2] = [0x13, 0x00];
+        let mut executor = dpi_shift_executor(None);
+        let route = executor.dpi_cycle.read().unwrap().by_key["mouse"]
+            .target
+            .clone();
+        let mouse = crate::test_support::dpi_mouse(|| true);
+        crate::test_support::in_time(
+            "publishing the mouse",
+            openlogi_device::test_support::publish_scripted_channel(
+                &executor.access.registry,
+                "silent-led",
+                route.clone(),
+                move |request| {
+                    let lookup = request[2] == 0 && request[3] >> 4 == 0;
+                    if lookup && request[4..6] == LED_LOOKUP {
+                        return None;
+                    }
+                    mouse(request)
+                },
+            ),
+        )
+        .await;
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        executor.requests = requests;
+        publish_speed_mouse(&executor, &route);
+
+        executor.dispatch(
+            &Action::TogglePrecisionMode,
+            Some(&ConfigKey::legacy_model("mouse")),
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while executor.access.sensor_dpis.get(&route) != Some(Dpi::new(800)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the DPI is known while the LED is silent");
+        assert!(
+            received.try_recv().is_err(),
+            "the write still waits for the LED"
+        );
+    }
+
     #[test]
     fn a_dpi_step_reads_the_mouse_only_while_its_dpi_is_unknown() {
         let unknown = dpi_shift_executor(None);
-        assert!(unknown.step_dpi_from_reading(Some("mouse"), DpiCycleState::step_up_from));
-        assert!(unknown.step_dpi_from_reading(Some("mouse"), DpiCycleState::step_down_from));
-        assert!(!unknown.step_dpi_from_reading(Some("missing"), DpiCycleState::step_up_from));
+        assert!(unknown.step_dpi_from_reading(
+            Some(&ConfigKey::legacy_model("mouse")),
+            DpiCycleState::step_up_from
+        ));
+        assert!(unknown.step_dpi_from_reading(
+            Some(&ConfigKey::legacy_model("mouse")),
+            DpiCycleState::step_down_from
+        ));
+        assert!(!unknown.step_dpi_from_reading(
+            Some(&ConfigKey::legacy_model("missing")),
+            DpiCycleState::step_up_from
+        ));
 
         let known = dpi_shift_executor(Some(Dpi::new(1600)));
-        assert!(!known.step_dpi_from_reading(Some("mouse"), DpiCycleState::step_up_from));
+        assert!(!known.step_dpi_from_reading(
+            Some(&ConfigKey::legacy_model("mouse")),
+            DpiCycleState::step_up_from
+        ));
     }
 
     /// A preset step caches its DPI when the write is requested. When the mouse
@@ -1651,14 +1933,24 @@ mod tests {
             receiver_uid: "AA00".into(),
             slot: 1,
         };
-        let stepped = executor.pick_preset(Some("mouse"), DpiCycleState::step_up);
+        let stepped = executor.pick_preset(
+            Some(&ConfigKey::legacy_model("mouse")),
+            DpiCycleState::step_up,
+        );
         assert_eq!(stepped.map(|(dpi, _)| dpi), Some(Dpi::new(1600)));
         executor.preset_rejected(route)(Dpi::new(1600));
-        assert_eq!(executor.dpi_cycle.read().unwrap().current("mouse"), None);
+        assert_eq!(
+            executor
+                .dpi_cycle
+                .read()
+                .unwrap()
+                .current(&ConfigKey::legacy_model("mouse")),
+            None
+        );
 
         let press = PressToken::hook_for_test(1, ButtonId::G6);
         let mut held = HeldDpiShifts::default();
-        held.start(&executor, &press, Some("mouse"));
+        held.start(&executor, &press, Some(&ConfigKey::legacy_model("mouse")));
         let shift = held.by_device.values().next().unwrap();
         // What the shift's own write reads from the mouse, which kept 400.
         shift.before.set(Dpi::new(400));
@@ -1673,11 +1965,21 @@ mod tests {
             receiver_uid: "AA00".into(),
             slot: 1,
         };
-        executor.pick_preset(Some("mouse"), DpiCycleState::step_up);
-        executor.pick_preset(Some("mouse"), DpiCycleState::step_down);
+        executor.pick_preset(
+            Some(&ConfigKey::legacy_model("mouse")),
+            DpiCycleState::step_up,
+        );
+        executor.pick_preset(
+            Some(&ConfigKey::legacy_model("mouse")),
+            DpiCycleState::step_down,
+        );
         executor.preset_rejected(route)(Dpi::new(1600));
         assert_eq!(
-            executor.dpi_cycle.read().unwrap().current("mouse"),
+            executor
+                .dpi_cycle
+                .read()
+                .unwrap()
+                .current(&ConfigKey::legacy_model("mouse")),
             Some(Dpi::new(400))
         );
     }
@@ -1690,8 +1992,8 @@ mod tests {
             PressToken::hook_for_test(2, ButtonId::G7),
         );
         let mut held = HeldDpiShifts::default();
-        held.start(&executor, &first, Some("mouse"));
-        held.start(&executor, &second, Some("mouse"));
+        held.start(&executor, &first, Some(&ConfigKey::legacy_model("mouse")));
+        held.start(&executor, &second, Some(&ConfigKey::legacy_model("mouse")));
         held.end(&executor, &first);
         assert_eq!(held.by_device.values().next().map(|h| h.presses), Some(1));
         held.end(&executor, &second);
@@ -1708,12 +2010,12 @@ mod tests {
             PressToken::hook_for_test(2, ButtonId::G6),
         );
         let mut held = HeldDpiShifts::default();
-        held.start(&executor, &first, Some("mouse"));
+        held.start(&executor, &first, Some(&ConfigKey::legacy_model("mouse")));
         let before = held.by_device.values().next().unwrap().before.clone();
         before.set(Dpi::new(1200));
         held.end(&executor, &first);
 
-        held.start(&executor, &second, Some("mouse"));
+        held.start(&executor, &second, Some(&ConfigKey::legacy_model("mouse")));
         let again = &held.by_device.values().next().unwrap().before;
         assert_eq!(again.get(), Some(Dpi::new(1200)));
         before.clear();
@@ -1729,10 +2031,14 @@ mod tests {
         executor.dpi_cycle.read().unwrap().by_key["mouse"]
             .before_shift
             .set(Dpi::new(1200));
-        executor.dpi_cycle.write().unwrap().reconnected("mouse");
+        executor
+            .dpi_cycle
+            .write()
+            .unwrap()
+            .reconnected(&ConfigKey::legacy_model("mouse"));
 
         let mut held = HeldDpiShifts::default();
-        held.start(&executor, &press, Some("mouse"));
+        held.start(&executor, &press, Some(&ConfigKey::legacy_model("mouse")));
         assert_eq!(held.by_device.values().next().unwrap().before.get(), None);
     }
 
@@ -1741,7 +2047,7 @@ mod tests {
         let executor = dpi_shift_executor(Some(Dpi::new(1200)));
         let press = PressToken::hook_for_test(1, ButtonId::G6);
         let mut held = HeldDpiShifts::default();
-        held.start(&executor, &press, Some("mouse"));
+        held.start(&executor, &press, Some(&ConfigKey::legacy_model("mouse")));
 
         let route = DeviceRoute::Bolt {
             receiver_uid: "AA00".into(),
@@ -1758,7 +2064,7 @@ mod tests {
     fn dpi_shift_returns_to_the_dpi_last_set_or_else_the_one_it_read() {
         let mut cycles = DpiCycles::default();
         cycles.by_key.insert(
-            "mouse".into(),
+            ConfigKey::legacy_model("mouse"),
             DpiCycleState::new(
                 vec![Dpi::new(400), Dpi::new(1600)],
                 DeviceRoute::Bolt {
@@ -1769,7 +2075,7 @@ mod tests {
         );
         let held = HeldDpiShift {
             presses: 1,
-            key: "mouse".into(),
+            key: ConfigKey::legacy_model("mouse"),
             route: DeviceRoute::Bolt {
                 receiver_uid: "AA00".into(),
                 slot: 1,
@@ -1781,7 +2087,10 @@ mod tests {
         assert_eq!(held.restore_to(&cycles), None);
         held.before.set(Dpi::new(1200));
         assert_eq!(held.restore_to(&cycles), Some(Dpi::new(1200)));
-        cycles.state_for(Some("mouse")).unwrap().step_up();
+        cycles
+            .state_for(Some(&ConfigKey::legacy_model("mouse")))
+            .unwrap()
+            .step_up();
         assert_eq!(held.restore_to(&cycles), Some(Dpi::new(1600)));
     }
 
@@ -1793,7 +2102,7 @@ mod tests {
         speeds.publish(
             None,
             [crate::pointer_speed::SpeedMouse {
-                key: "mouse".to_string(),
+                key: ConfigKey::legacy_model("mouse"),
                 route: DeviceRoute::Bolt {
                     receiver_uid: "AA00".into(),
                     slot: 1,
@@ -1805,11 +2114,14 @@ mod tests {
         executor.pointer_speeds = Arc::clone(&speeds);
         let press = PressToken::hook_for_test(1, ButtonId::G7);
         let mut held = HeldDpiShifts::default();
-        held.start(&executor, &press, Some("mouse"));
+        held.start(&executor, &press, Some(&ConfigKey::legacy_model("mouse")));
         let before = held.by_device.values().next().unwrap().before.clone();
         before.set(Dpi::new(1200));
         let (on, _) = speeds
-            .toggle_precision(Some("mouse"), PrecisionPress::Assigned)
+            .toggle_precision(
+                Some(&ConfigKey::legacy_model("mouse")),
+                PrecisionPress::Assigned,
+            )
             .expect("a DPI mouse toggles precision mode");
         assert!(on);
 
@@ -1826,7 +2138,7 @@ mod tests {
         speeds.publish(
             None,
             [crate::pointer_speed::SpeedMouse {
-                key: "mouse".to_string(),
+                key: ConfigKey::legacy_model("mouse"),
                 route: DeviceRoute::Bolt {
                     receiver_uid: "AA00".into(),
                     slot: 1,
@@ -1835,13 +2147,16 @@ mod tests {
             }],
         );
         speeds
-            .toggle_precision(Some("mouse"), PrecisionPress::Assigned)
+            .toggle_precision(
+                Some(&ConfigKey::legacy_model("mouse")),
+                PrecisionPress::Assigned,
+            )
             .expect("precision on");
         let mut executor = dpi_shift_executor(None);
         executor.pointer_speeds = Arc::clone(&speeds);
         let press = PressToken::hook_for_test(1, ButtonId::G7);
         let mut held = HeldDpiShifts::default();
-        held.start(&executor, &press, Some("mouse"));
+        held.start(&executor, &press, Some(&ConfigKey::legacy_model("mouse")));
         let before = held.by_device.values().next().unwrap().before.clone();
         before.set(Dpi::new(1200));
 
@@ -1860,7 +2175,7 @@ mod tests {
         speeds.publish(
             None,
             [crate::pointer_speed::SpeedMouse {
-                key: "mouse".to_string(),
+                key: ConfigKey::legacy_model("mouse"),
                 route: DeviceRoute::Bolt {
                     receiver_uid: "AA00".into(),
                     slot: 1,
@@ -1871,9 +2186,12 @@ mod tests {
         let mut executor = dpi_shift_executor(Some(Dpi::new(400)));
         executor.pointer_speeds = speeds;
 
-        executor.host_mode_entered("mouse");
+        executor.host_mode_entered(&ConfigKey::legacy_model("mouse"));
         let cycles = executor.dpi_cycle.read().expect("dpi_cycle lock");
-        assert_eq!(cycles.current("mouse"), Some(Dpi::new(1600)));
+        assert_eq!(
+            cycles.current(&ConfigKey::legacy_model("mouse")),
+            Some(Dpi::new(1600))
+        );
     }
 
     #[test]
@@ -1885,7 +2203,7 @@ mod tests {
                 assert_eq!(
                     dispatch_browser_navigation(
                         &action,
-                        ActionDispatchTarget::SafariProcess(417),
+                        ActionDispatchTarget::SafariProcess(ProcessId::new(417).unwrap()),
                         |pid, direction| {
                             pid_and_direction = Some((pid, direction));
                             navigated
@@ -1894,7 +2212,10 @@ mod tests {
                     ),
                     navigated
                 );
-                assert_eq!(pid_and_direction, Some((417, forward)));
+                assert_eq!(
+                    pid_and_direction,
+                    Some((ProcessId::new(417).unwrap(), forward))
+                );
                 assert!(!keyboard);
             }
         }
@@ -1984,7 +2305,7 @@ mod tests {
 
         assert!(!dispatch_browser_navigation(
             &Action::BrowserBack,
-            ActionDispatchTarget::SafariProcess(417),
+            ActionDispatchTarget::SafariProcess(ProcessId::new(417).unwrap()),
             |_, _| false,
             || panic!("stale Safari targets must not fall back"),
         ));

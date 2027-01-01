@@ -32,7 +32,7 @@ fn id(a: ButtonId, b: ButtonId) -> ChordId {
 
 fn table(window: Duration) -> ChordTable {
     ChordTable::new(
-        "mouse",
+        Some(&ConfigKey::legacy_model("mouse")),
         window,
         [(id(ButtonId::Back, ButtonId::Forward), CHORD_ACTION)],
     )
@@ -413,7 +413,7 @@ fn a_chord_counts_by_the_producers_stamp_inside_the_window_inclusive() {
 fn the_log_judges_every_held_partner_with_its_gap_while_it_is_known() {
     let start = Instant::now();
     let chords = ChordTable::new(
-        "mouse",
+        Some(&ConfigKey::legacy_model("mouse")),
         WINDOW,
         [
             (id(ButtonId::Back, ButtonId::Forward), CHORD_ACTION),
@@ -487,7 +487,7 @@ fn a_chord_needs_one_scope_and_both_sides_to_list_it() {
     let back = chords.member(ButtonId::Back).expect("member").arm(start);
 
     let elsewhere = ChordTable::new(
-        "other-mouse",
+        Some(&ConfigKey::legacy_model("other-mouse")),
         WINDOW,
         [(id(ButtonId::Back, ButtonId::Forward), CHORD_ACTION)],
     );
@@ -502,7 +502,7 @@ fn a_chord_needs_one_scope_and_both_sides_to_list_it() {
     );
 
     let other_profile = ChordTable::new(
-        "mouse",
+        Some(&ConfigKey::legacy_model("mouse")),
         WINDOW,
         [(id(ButtonId::Forward, ButtonId::MiddleClick), CHORD_ACTION)],
     );
@@ -520,7 +520,11 @@ fn a_chord_needs_one_scope_and_both_sides_to_list_it() {
 #[test]
 fn a_device_without_chords_never_arms_a_press_or_holds_one_back() {
     let start = Instant::now();
-    let empty = ChordTable::for_device(&openlogi_core::config::Config::default(), Some("m"), None);
+    let empty = ChordTable::for_device(
+        &openlogi_core::config::Config::default(),
+        Some(&ConfigKey::legacy_model("m")),
+        None,
+    );
     assert_eq!(empty, ChordTable::default());
     let binding = Binding::Single(SOLO);
     for button in ButtonId::ALL {
@@ -558,7 +562,7 @@ fn a_non_member_in_a_table_with_chords_is_not_held_back() {
 #[test]
 fn a_button_can_belong_to_several_chords_and_the_first_pair_wins() {
     let chords = ChordTable::new(
-        "mouse",
+        Some(&ConfigKey::legacy_model("mouse")),
         WINDOW,
         [
             (id(ButtonId::Back, ButtonId::Forward), Action::Copy),
@@ -642,7 +646,7 @@ fn a_pulse_commits_an_open_window_too() {
 /// Complete Back+Forward with `action`, returning both member keys.
 fn completed(state: &mut ButtonState, action: &Action, start: Instant) -> (PressKey, PressKey) {
     let chords = ChordTable::new(
-        "mouse",
+        Some(&ConfigKey::legacy_model("mouse")),
         WINDOW,
         [(id(ButtonId::Back, ButtonId::Forward), action.clone())],
     );
@@ -962,7 +966,7 @@ fn a_pointer_change_ends_a_chord_but_not_the_members_release() {
 fn a_chord_can_cross_the_hook_and_hidpp_and_follows_the_hidpp_device() {
     let start = Instant::now();
     let chords = table(WINDOW);
-    let session = HidppSessionId::with_epoch("mouse", 7);
+    let session = HidppSessionId::with_epoch(&ConfigKey::legacy_model("mouse"), 7);
     for hook_first in [true, false] {
         let hook = press(1, ButtonId::Back, None, &chords, start);
         let hidpp = press_from(
@@ -984,7 +988,7 @@ fn a_chord_can_cross_the_hook_and_hidpp_and_follows_the_hidpp_device() {
         assert_eq!(fired(&events), [CHORD_ACTION]);
         assert_eq!(
             chord_press(&state).and_then(ActivePress::device_key),
-            Some("mouse")
+            Some(&ConfigKey::legacy_model("mouse"))
         );
 
         // Losing the hook alone still ends the chord the HID++ member started.

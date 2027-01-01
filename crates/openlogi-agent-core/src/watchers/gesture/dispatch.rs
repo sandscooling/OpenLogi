@@ -126,7 +126,7 @@ impl InputDispatcher {
     ) -> bool {
         let is_shift = plan.bindings.get(&button).is_some_and(Binding::is_gshift);
         if is_shift {
-            debug!(key = session.device_key(), ?button, "G-Shift held");
+            debug!(key = %session.device_key(), ?button, "G-Shift held");
             self.shift_held.press(session, button);
             self.publish_shift(session);
         }
@@ -182,7 +182,7 @@ impl InputDispatcher {
         match input {
             CapturedInput::Gesture(button, direction) => {
                 let Some(press) = self.held.token(session, button) else {
-                    debug!(key, %button, ?direction, "gesture from a canceled button lifecycle — ignored");
+                    debug!(%key, %button, ?direction, "gesture from a canceled button lifecycle — ignored");
                     return;
                 };
                 if let Some(action) = plan
@@ -191,16 +191,16 @@ impl InputDispatcher {
                     .or_else(|| plan.side_gesture_bindings.get(&button))
                     .and_then(|map| map.get(&direction))
                 {
-                    debug!(key, %button, ?direction, action = %action.label(), "gesture → action");
+                    debug!(%key, %button, ?direction, action = %action.label(), "gesture → action");
                     if !self
                         .outputs
                         .actions
                         .try_dispatch_while_pressed(press, action)
                     {
-                        debug!(key, %button, ?direction, "gesture press no longer active — ignored");
+                        debug!(%key, %button, ?direction, "gesture press no longer active — ignored");
                     }
                 } else {
-                    debug!(key, %button, ?direction, "gesture with no binding — ignored");
+                    debug!(%key, %button, ?direction, "gesture with no binding — ignored");
                 }
             }
             CapturedInput::ButtonDown(button) => {
@@ -217,16 +217,16 @@ impl InputDispatcher {
                     || binding
                         .is_some_and(|binding| binding.is_wheel_hold() || binding.is_drag_hold());
                 if let Some(binding) = binding {
-                    debug!(key, ?button, action = %binding.click_action().label(), "HID++ button → binding");
+                    debug!(%key, ?button, action = %binding.click_action().label(), "HID++ button → binding");
                 } else {
-                    debug!(key, ?button, "HID++ button with no binding — ignored");
+                    debug!(%key, ?button, "HID++ button with no binding — ignored");
                 }
                 let press = self
                     .outputs
                     .actions
                     .try_hidpp_button_down(session, button, binding, chord, pointer);
                 if tracks_hold {
-                    let dpi = self.outputs.actions.known_dpi(key);
+                    let dpi = self.outputs.actions.sensor_dpi(key);
                     let drag = match binding {
                         Some(Binding::DragHold(hold)) => Some(DragStart::new(hold.drag(), dpi)),
                         _ => None,
@@ -249,7 +249,7 @@ impl InputDispatcher {
             }
             CapturedInput::ButtonPulse(button) => {
                 if button == ButtonId::Thumbwheel && self.held.drag_held(session) {
-                    debug!(key, "thumb-wheel tap during a drag hold — ignored");
+                    debug!(%key, "thumb-wheel tap during a drag hold — ignored");
                     return;
                 }
                 self.dispatch_button_pulse(session, plan, button);
@@ -295,9 +295,9 @@ impl InputDispatcher {
         let key = session.device_key();
         let binding = plan.bindings.get(&button);
         if let Some(binding) = binding {
-            debug!(key, ?button, action = %binding.click_action().label(), "HID++ button pulse → binding");
+            debug!(%key, ?button, action = %binding.click_action().label(), "HID++ button pulse → binding");
         } else {
-            debug!(key, ?button, "HID++ button pulse with no binding — ignored");
+            debug!(%key, ?button, "HID++ button pulse with no binding — ignored");
         }
         self.outputs.actions.dispatch_hidpp_button_pulse(
             session,
@@ -319,15 +319,15 @@ impl InputDispatcher {
     ) {
         let key = session.device_key();
         let Some(press) = self.held.token(session, button) else {
-            debug!(key, %button, delta, "held wheel from a canceled button lifecycle — ignored");
+            debug!(%key, %button, delta, "held wheel from a canceled button lifecycle — ignored");
             return;
         };
         if !self.outputs.actions.try_hold_used_while_pressed(press) {
-            debug!(key, %button, delta, "held wheel after the press ended — ignored");
+            debug!(%key, %button, delta, "held wheel after the press ended — ignored");
             return;
         }
         let Some(Binding::WheelHold(binding)) = plan.bindings.get(&button) else {
-            debug!(key, %button, "held wheel without a wheel-hold binding — ignored");
+            debug!(%key, %button, "held wheel without a wheel-hold binding — ignored");
             return;
         };
         match binding.wheel() {
@@ -361,8 +361,8 @@ impl InputDispatcher {
             |press| actions.try_hold_used_while_pressed(press),
         );
         match outcome {
-            Motion::Started(kind) => debug!(key, %button, ?kind, "drag hold → trackpad gesture"),
-            Motion::Stale => debug!(key, %button, "drag from an ended press — canceled"),
+            Motion::Started(kind) => debug!(%key, %button, ?kind, "drag hold → trackpad gesture"),
+            Motion::Stale => debug!(%key, %button, "drag from an ended press — canceled"),
             Motion::Ignored | Motion::Gathering | Motion::Moved => {}
         }
     }
@@ -382,7 +382,7 @@ impl InputDispatcher {
         // the middle of the swipe.
         if self.held.drag_held(session) {
             debug!(
-                key = session.device_key(),
+                key = %session.device_key(),
                 "thumb wheel during a drag hold — ignored"
             );
             return;
@@ -400,11 +400,11 @@ impl InputDispatcher {
         ) {
             WheelOutput::Idle => {}
             WheelOutput::Scroll(delta) => {
-                debug!(key, ?button, action = %action.label(), ?delta, "thumb wheel → scroll");
+                debug!(%key, ?button, action = %action.label(), ?delta, "thumb wheel → scroll");
                 self.outputs.post_scroll(session, delta);
             }
             WheelOutput::FireAction(repeats) => {
-                debug!(key, ?button, action = %action.label(), repeats, "thumb wheel → action");
+                debug!(%key, ?button, action = %action.label(), repeats, "thumb wheel → action");
                 for _ in 0..repeats {
                     self.outputs.actions.dispatch_pointer_action(
                         action,

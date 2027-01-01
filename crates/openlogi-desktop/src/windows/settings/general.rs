@@ -5,14 +5,14 @@ use super::{
     div, theme,
 };
 use crate::ui::commit_slider::SliderUnit;
+use crate::ui::components::Toggle;
 use crate::ui::slider_row::SliderRow;
 use crate::ui::theme::FocusRingStyle as _;
 use crate::ui::theme::PressableStyle as _;
 use crate::ui::theme::Typography as _;
 use gpui_kit::base::Button as BaseButton;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::radio::{Radio, RadioGroup};
-use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Selectable as _, Sizable as _};
 use openlogi_core::config::{
     MicrophoneIndicatorPosition, MouseProfileTarget, chords_supported, click_lock_supported,
 };
@@ -207,17 +207,17 @@ fn click_lock_items(group: SettingGroup, rows: ClickLockRows) -> SettingGroup {
 }
 
 /// The click-lock switch. `SettingField::switch` has no handle on its control,
-/// so this renders the same `Switch` under a selector of its own.
+/// so this renders the app's [`Toggle`] under a selector of its own.
 fn click_lock_item(enabled: bool, can_run: bool) -> SettingItem {
     SettingItem::new(
         tr!("pointer.click_lock"),
         SettingField::render(move |options, _, _| {
             div().debug_selector(|| "click-lock-switch".into()).child(
-                Switch::new("click-lock")
-                    .checked(enabled)
+                Toggle::new("click-lock")
+                    .accessibility_label(tr!("pointer.click_lock"))
+                    .selected(enabled)
                     .disabled(options.is_disabled())
-                    .with_size(options.size())
-                    .on_click(|enabled: &bool, _, cx: &mut App| {
+                    .on_change(|enabled, _, cx| {
                         AppState::apply(cx, |state| state.commit_click_lock(*enabled));
                     }),
             )
@@ -558,7 +558,7 @@ mod tests {
     fn the_click_lock_switch_turns_the_setting_on_and_off(cx: &mut TestAppContext) {
         let _locale = LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("el");
-        let mut visual = settings_window(cx, Config::ephemeral(), false);
+        let mut visual = settings_window(cx, Config::default(), false);
         let viewport = Bounds::new(point(px(0.), px(0.)), size(px(920.), px(640.)));
         let switch = visual.debug_bounds("click-lock-switch").unwrap();
         assert!(viewport.contains(&switch.origin) && viewport.contains(&switch.bottom_right()));
@@ -586,7 +586,7 @@ mod tests {
     fn a_failed_save_leaves_click_lock_off(cx: &mut TestAppContext) {
         let _locale = LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("en");
-        let mut visual = settings_window(cx, Config::ephemeral(), true);
+        let mut visual = settings_window(cx, Config::default(), true);
         click_at(&mut visual, "click-lock-switch");
         assert!(!click_lock(&mut visual).enabled);
     }
@@ -598,7 +598,7 @@ mod tests {
     fn the_hold_slider_commits_a_step_on_release(cx: &mut TestAppContext) {
         let _locale = LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("en");
-        let mut config = Config::ephemeral();
+        let mut config = Config::default();
         config.app_settings.click_lock.enabled = true;
         let mut visual = settings_window(cx, config, false);
         assert_eq!(click_lock(&mut visual).hold_ms, ClickLockHold::DEFAULT);
@@ -623,7 +623,7 @@ mod tests {
     fn the_click_lock_rows_refuse_input_without_a_hook(cx: &mut TestAppContext) {
         let _locale = LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("en");
-        let mut config = Config::ephemeral();
+        let mut config = Config::default();
         config.app_settings.click_lock.enabled = true;
         let mut visual = settings_window(cx, config, false);
 
@@ -660,7 +660,7 @@ mod tests {
     fn the_chord_window_slider_commits_a_step_on_release(cx: &mut TestAppContext) {
         let _locale = LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("el");
-        let mut visual = settings_window(cx, Config::ephemeral(), false);
+        let mut visual = settings_window(cx, Config::default(), false);
         let viewport = Bounds::new(point(px(0.), px(0.)), size(px(920.), px(640.)));
         let row = visual.debug_bounds("chord-window").unwrap();
         assert!(viewport.contains(&row.origin) && viewport.contains(&row.bottom_right()));
@@ -680,7 +680,7 @@ mod tests {
     fn a_failed_save_keeps_the_chord_window(cx: &mut TestAppContext) {
         let _locale = LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("en");
-        let mut visual = settings_window(cx, Config::ephemeral(), true);
+        let mut visual = settings_window(cx, Config::default(), true);
         click_at(&mut visual, "chord-window");
         assert_eq!(chord_window(&mut visual), ChordWindow::DEFAULT);
     }
@@ -691,7 +691,7 @@ mod tests {
     fn no_other_platform_shows_the_chord_window(cx: &mut TestAppContext) {
         let _locale = LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("en");
-        let mut visual = settings_window(cx, Config::ephemeral(), false);
+        let mut visual = settings_window(cx, Config::default(), false);
         assert!(visual.debug_bounds("chord-window").is_none());
     }
 
@@ -701,7 +701,7 @@ mod tests {
     fn no_other_platform_shows_click_lock(cx: &mut TestAppContext) {
         let _locale = LOCALE_LOCK.lock().unwrap();
         rust_i18n::set_locale("en");
-        let mut config = Config::ephemeral();
+        let mut config = Config::default();
         config.app_settings.click_lock.enabled = true;
         let mut visual = settings_window(cx, config, false);
         assert!(visual.debug_bounds("click-lock-switch").is_none());
@@ -718,7 +718,7 @@ mod tests {
             theme::register_builtin_themes(cx);
         });
         cx.update(|cx| {
-            let mut config = Config::ephemeral();
+            let mut config = Config::default();
             config.app_settings.ui_scale = UiScale::ExtraLarge;
             let (commands, _) = tokio::sync::mpsc::unbounded_channel();
             let resolver = AssetResolver::new();
@@ -800,7 +800,7 @@ mod tests {
         ] {
             rust_i18n::set_locale(locale);
             cx.update(|cx| {
-                let mut config = Config::ephemeral();
+                let mut config = Config::default();
                 config.app_settings.ui_scale = scale;
                 let (commands, _) = tokio::sync::mpsc::unbounded_channel();
                 let resolver = AssetResolver::new();

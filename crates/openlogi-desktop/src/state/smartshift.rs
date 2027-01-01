@@ -2,11 +2,12 @@
 //! swr-backed queries owned by the device-read service.
 
 use gpui::App;
-use openlogi_core::config::{SMARTSHIFT_AUTO_DISENGAGE_DEFAULT, SmartShift};
-use openlogi_core::hid::{DeviceRoute, SmartShiftAutoDisengage, SmartShiftStatus};
+use openlogi_core::config::{
+    ConfigKey, LinkSetting, SMARTSHIFT_AUTO_DISENGAGE_DEFAULT, SmartShift,
+};
+use openlogi_core::hid::{DeviceRoute, SmartShiftAutoDisengage, SmartShiftStatus, WriteError};
 use tracing::debug;
 
-use super::device_key::DeviceKey;
 use super::events::StateEvents;
 use super::load::SmartShiftLoad;
 use super::{AppState, SmartShiftWriteStatus, StateEvent, WriteId};
@@ -62,28 +63,50 @@ impl SmartShiftDeviceState {
 }
 
 impl AppState {
-    pub(crate) fn retry_smartshift_read(&mut self, key: &DeviceKey) -> StateEvents {
+    pub(crate) fn retry_smartshift_read(&mut self, key: &ConfigKey) -> StateEvents {
         self.retry_smartshift(key);
         StateEvent::SmartShiftChanged(key.clone()).into()
     }
 
-    /// Not an [`AppState::apply`] call because the confirming read is a query
-    /// subscription, which only the entity's own context can open.
     pub(crate) fn update_smartshift(cx: &mut App, status: SmartShiftStatus) {
+        Self::apply(cx, |state| state.commit_smartshift(status));
+    }
+
+    /// A reply for an older pick cannot start a confirmation for the current one.
+    pub(crate) fn smartshift_written(
+        cx: &mut App,
+        key: ConfigKey,
+        route: DeviceRoute,
+        write_id: WriteId,
+        result: Result<(), WriteError>,
+    ) {
         Self::update(cx, |state, cx| {
-            let (events, confirmation) = state.commit_smartshift(status);
-            if let Some((key, route, write_id)) = confirmation
-                && !state.pointer.reads.confirm_smartshift(
+            if state
+                .devices
+                .sessions
+                .get(&key)
+                .and_then(|session| session.smartshift.confirming_expected(write_id))
+                .is_none()
+            {
+                return;
+            }
+            let confirming = match result {
+                Ok(()) => state.pointer.reads.confirm_smartshift(
                     key.clone(),
                     route,
                     write_id,
                     state.ipc_sender(),
                     cx,
-                )
-            {
+                ),
+                Err(error) => {
+                    debug!(%error, key = %key, "SmartShift write did not land");
+                    false
+                }
+            };
+            if !confirming {
                 state.fail_smartshift_confirm(&key, write_id);
             }
-            events.emit(cx);
+            StateEvents::from(StateEvent::SmartShiftChanged(key)).emit(cx);
         });
     }
 
@@ -106,7 +129,7 @@ impl AppState {
             })
     }
 
-    pub(crate) fn smartshift_load_for(&self, key: &DeviceKey) -> SmartShiftLoad {
+    pub(crate) fn smartshift_load_for(&self, key: &ConfigKey) -> SmartShiftLoad {
         self.pointer
             .reads
             .load::<SmartShiftStatus>(key)
@@ -128,7 +151,7 @@ impl AppState {
     /// discovery, and clear any post-write confirmation banner along with it.
     /// Backs the "click to retry" affordance on a [`SmartShiftLoad::Failed`]
     /// device and on a failed write confirmation.
-    pub fn retry_smartshift(&mut self, key: &DeviceKey) {
+    pub fn retry_smartshift(&mut self, key: &ConfigKey) {
         self.pointer.reads.retry::<SmartShiftStatus>(key);
         if let Some(entry) = self.devices.sessions.get_mut(key) {
             entry.smartshift.reset();
@@ -136,7 +159,7 @@ impl AppState {
     }
     /// The service's flight guard independently rejects callbacks from queries
     /// replaced by a newer confirmation.
-    pub(crate) fn apply_smartshift_read(&mut self, key: &DeviceKey, write_id: WriteId) {
+    pub(crate) fn apply_smartshift_read(&mut self, key: &ConfigKey, write_id: WriteId) {
         let expected = self
             .devices
             .sessions
@@ -161,60 +184,55 @@ impl AppState {
     /// Persisted to `config.toml` because the values live in device RAM and reset
     /// on a power cycle (#189), so the agent re-applies them when the device
     /// reconnects.
-    pub(super) fn commit_smartshift(
-        &mut self,
-        status: SmartShiftStatus,
-    ) -> (StateEvents, Option<(DeviceKey, DeviceRoute, WriteId)>) {
+    pub(super) fn commit_smartshift(&mut self, status: SmartShiftStatus) -> StateEvents {
         let status = with_persistable_threshold(status);
         let events = self.for_current_device(StateEvent::SmartShiftChanged);
         let Some(record) = self.current_record() else {
             debug!("no active device — SmartShift change ignored");
-            return (events, None);
+            return events;
         };
         let key = record.device_key();
-        let persistent_key = record.persistent_config_key().map(str::to_string);
+        let persistent_key = record.persistent_config_key().cloned();
         let route = record.route.clone();
+        let route_key = record.route_key.clone();
         if let Some(persistent_key) = persistent_key {
             self.config.edit(|config| {
-                config.set_smartshift(
-                    &persistent_key,
-                    openlogi_core::config::SmartShift::from(status),
-                );
+                config.edit_device(&persistent_key, |device| {
+                    device.set_link_setting(
+                        &route_key,
+                        LinkSetting::SmartShift(Some(SmartShift::from(status))),
+                    );
+                });
             });
             if !self.persist_and_reload("SmartShift") {
-                return (events, None);
+                return events;
             }
         }
-        if let Some(route) = &route {
-            self.send_ipc(crate::services::ipc::SetSmartShift {
-                route: route.clone(),
-                status,
-            });
-        }
-        // Reflect the write immediately so the panel doesn't flicker back to
-        // the previous value before a re-read lands, but queue a confirming
-        // re-read: the write is fire-and-forget, so a sleeping device that
-        // rejected or timed it out would otherwise leave this optimistic value
-        // showing as "applied" forever (Ready blocks any further read).
         let expected = status;
         self.pointer.reads.set_ready(&key, expected);
-        let confirmation = route.map(|route| {
+        if let Some(route) = route {
             let write_id = WriteId::next();
             self.devices
                 .sessions
                 .entry(key.clone())
                 .or_default()
                 .smartshift = SmartShiftDeviceState::Confirming { expected, write_id };
-            (key.clone(), route, write_id)
-        });
-        if confirmation.is_none() {
+            if !self.send_ipc(crate::services::ipc::SetSmartShift {
+                route,
+                status,
+                key: key.clone(),
+                write: write_id,
+            }) {
+                self.fail_smartshift_confirm(&key, write_id);
+            }
+        } else {
             self.devices.sessions.entry(key).or_default().smartshift =
                 SmartShiftDeviceState::Failed;
         }
-        (events, confirmation)
+        events
     }
     /// Mark a post-write confirmation as failed when its reply channel closes.
-    pub fn fail_smartshift_confirm(&mut self, key: &DeviceKey, write_id: WriteId) {
+    pub fn fail_smartshift_confirm(&mut self, key: &ConfigKey, write_id: WriteId) {
         if let Some(entry) = self.devices.sessions.get_mut(key) {
             entry.smartshift.fail_confirmation(write_id);
         }

@@ -24,9 +24,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use openlogi_core::color::Rgb;
-use openlogi_core::config::Lighting;
+use openlogi_core::config::{ConfigKey, Lighting};
+use openlogi_core::device::{ReceiverUid, UnitId};
+use openlogi_core::hid::HostSlot;
+use openlogi_device_registry::{HidUsage, UsbId};
 use openlogi_hid::{
-    CaptureChannelSlot, ChannelRegistry, DeviceIoGate, DeviceRoute, Dpi, FollowerLink,
+    CaptureChannelSlot, ChannelRegistry, DeviceIoGate, DeviceRoute, Dpi, DpiTarget, FollowerLink,
     FollowerRelease, HidppOperation, HostOs, HostSwitchError, LeadCookie, OsLayoutOutcome,
     PointerSpeed, ReportRate, SharedChannel, SmartShiftStatus, WeakSharedChannel, WriteError,
 };
@@ -44,10 +47,12 @@ mod context;
 mod disable_keys;
 mod light;
 mod rgb_control;
+mod sensor_dpi;
 mod write_order;
 
 pub use context::HardwareContext;
 pub(crate) use disable_keys::{write_disabled_keys_in_background, write_manual_disable_keys};
+pub(crate) use sensor_dpi::SensorDpis;
 pub(crate) use write_order::{WriteOrder, WriteTicket};
 
 /// `hidpp` bounds each request, but not a write that sends several; a write to
@@ -58,10 +63,10 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// though their device indices differ.
 #[derive(Clone, PartialEq, Eq)]
 enum TransportKey {
-    Bolt(String),
-    Unifying(String),
-    Direct(u16, u16),
-    RawHid(u16, u16, u16, u16, String),
+    Bolt(ReceiverUid),
+    Unifying(ReceiverUid),
+    Direct(UsbId),
+    RawHid(UsbId, HidUsage, String),
 }
 
 impl From<&DeviceRoute> for TransportKey {
@@ -72,7 +77,10 @@ impl From<&DeviceRoute> for TransportKey {
             DeviceRoute::Direct {
                 vendor_id,
                 product_id,
-            } => Self::Direct(*vendor_id, *product_id),
+            } => Self::Direct(UsbId {
+                vendor: *vendor_id,
+                product: *product_id,
+            }),
             DeviceRoute::RawHid {
                 vendor_id,
                 product_id,
@@ -80,10 +88,14 @@ impl From<&DeviceRoute> for TransportKey {
                 usage_id,
                 identity,
             } => Self::RawHid(
-                *vendor_id,
-                *product_id,
-                *usage_page,
-                *usage_id,
+                UsbId {
+                    vendor: *vendor_id,
+                    product: *product_id,
+                },
+                HidUsage {
+                    page: *usage_page,
+                    id: *usage_id,
+                },
                 identity.clone(),
             ),
         }
@@ -259,6 +271,7 @@ pub struct DeviceAccess {
     /// Host-lifecycle gate shared by every producer of proactive device I/O.
     pub device_io: DeviceIoGate,
     pub(crate) transport_turns: TransportTurns,
+    pub(crate) sensor_dpis: SensorDpis,
 }
 
 impl DeviceAccess {
@@ -269,14 +282,9 @@ impl DeviceAccess {
             access: self.clone(),
             route: route.clone(),
             unit: None,
+            settings_invalidation: None,
         }
     }
-}
-
-/// The all-zero ID of a device whose HID++ `0x0003` was never read names no
-/// device.
-pub(crate) fn known_unit(unit: [u8; 4]) -> Option<[u8; 4]> {
-    (unit != [0; 4]).then_some(unit)
 }
 
 /// One device's HID++ write or read, bound to the agent's capture and
@@ -288,7 +296,19 @@ pub struct DeviceOp {
     route: DeviceRoute,
     /// The `0x0003` unit ID the device on the route must report; `None` reaches
     /// whichever device is there.
-    unit: Option<[u8; 4]>,
+    unit: Option<UnitId>,
+    settings_invalidation: Option<Arc<SettingsInvalidation>>,
+}
+
+struct SettingsInvalidation {
+    observable: Arc<crate::observable::ObservableState>,
+    route: DeviceRoute,
+}
+
+impl Drop for SettingsInvalidation {
+    fn drop(&mut self) {
+        self.observable.announce_settings_changed(&self.route);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -319,13 +339,25 @@ impl From<Unresolved> for WriteError {
 }
 
 impl DeviceOp {
+    /// The last owner publishes invalidation after the background operation ends.
+    pub(crate) fn invalidating_settings(
+        mut self,
+        observable: &Arc<crate::observable::ObservableState>,
+    ) -> Self {
+        self.settings_invalidation = Some(Arc::new(SettingsInvalidation {
+            observable: Arc::clone(observable),
+            route: self.route.clone(),
+        }));
+        self
+    }
+
     /// The unit ID is read on the channel the write goes through, after the
     /// receiver lease is held: a device paired into a receiver slot after a change
     /// was asked for the one that left it never takes that change. Only
     /// [`Self::run`], [`Self::run_in_turn`], [`Self::run_in_order`] and the manual
     /// Disable Keys write can confirm the device; every other write refuses a bound
     /// op.
-    pub(crate) fn confirming(self, unit: Option<[u8; 4]>) -> Self {
+    pub(crate) fn confirming(self, unit: Option<UnitId>) -> Self {
         Self { unit, ..self }
     }
 
@@ -470,7 +502,8 @@ impl DeviceOp {
         let color = if lighting.enabled {
             let (r, g, b) = lighting.color.components();
             let scale = |c: u8| {
-                u8::try_from(u16::from(c) * u16::from(lighting.brightness) / 100).unwrap_or(c)
+                u8::try_from(u16::from(c) * u16::from(lighting.brightness.into_inner()) / 100)
+                    .unwrap_or(c)
             };
             Rgb::new(scale(r), scale(g), scale(b))
         } else {
@@ -750,8 +783,8 @@ pub fn toggle_smartshift_in_background(op: DeviceOp) {
 pub(crate) fn switch_host_in_background(
     op: DeviceOp,
     ticket: WriteTicket,
-    slot: u8,
-    unit_id: [u8; 4],
+    slot: HostSlot,
+    unit_id: UnitId,
 ) {
     let index = op.route.device_index();
     op.spawn_timed_write_in_order(
@@ -766,9 +799,9 @@ pub(crate) fn switch_host_in_background(
         move |result| {
             log_outcome(index, "Easy-Switch host switch", result, |sent| {
                 if sent {
-                    info!(index, slot, "Easy-Switch host switch sent");
+                    info!(index, %slot, "Easy-Switch host switch sent");
                 } else {
-                    debug!(index, slot, "device already on the channel — nothing sent");
+                    debug!(index, %slot, "device already on the channel — nothing sent");
                 }
             });
         },
@@ -871,7 +904,7 @@ pub(crate) fn write_pointer_speed_in_background(
                         SpeedTarget::Scaled(speed) => openlogi_hid::set_pointer_speed_on(&shared, speed)
                             .await
                             .map(Landed::Speed)?,
-                        SpeedTarget::Dpi(dpi) => openlogi_hid::set_dpi_target_on(&shared, dpi)
+                        SpeedTarget::Dpi(dpi) => op.access.sensor_dpis.write(&shared, dpi)
                             .await?
                             .map_or(Landed::NoDefaultDpi, Landed::Dpi),
                     };
@@ -956,22 +989,22 @@ enum Landed {
 /// this set when it starts and again just before it writes, and does not land
 /// after the user opted out.
 #[derive(Debug, Default)]
-pub(crate) struct KeptOsLayouts(Mutex<HashSet<String>>);
+pub(crate) struct KeptOsLayouts(Mutex<HashSet<ConfigKey>>);
 
 impl KeptOsLayouts {
-    pub(crate) fn keep(&self, key: &str) {
+    pub(crate) fn keep(&self, key: &ConfigKey) {
         self.lock().insert(key.to_owned());
     }
 
-    pub(crate) fn retain(&self, still_kept: impl Fn(&str) -> bool) {
+    pub(crate) fn retain(&self, still_kept: impl Fn(&ConfigKey) -> bool) {
         self.lock().retain(|key| still_kept(key));
     }
 
-    pub(crate) fn contains(&self, key: &str) -> bool {
+    pub(crate) fn contains(&self, key: &ConfigKey) -> bool {
         self.lock().contains(key)
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashSet<String>> {
+    fn lock(&self) -> MutexGuard<'_, HashSet<ConfigKey>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -980,7 +1013,7 @@ pub(crate) fn keep_os_layout_in_background(
     op: DeviceOp,
     host: HostOs,
     kept: Arc<KeptOsLayouts>,
-    key: String,
+    key: ConfigKey,
 ) {
     let index = op.route.device_index();
     op.spawn_replay(
@@ -1242,6 +1275,7 @@ pub(crate) fn reapply_mouse_volatile_in_background(
         access: op.access.clone(),
         route: op.route.clone(),
         unit: None,
+        settings_invalidation: op.settings_invalidation.clone(),
     };
     let index = op.route.device_index();
     let capture_plans = capture_plans.clone();
@@ -1261,11 +1295,14 @@ pub(crate) fn reapply_mouse_volatile_in_background(
                     log_wheel_result(index, *change, result);
                 }
                 if let Some(dpi) = dpi {
-                    let result = timed_on_current_channel(op, |shared| async move {
-                        openlogi_hid::set_dpi_on(&shared, dpi).await
+                    let result = timed_on_current_channel(op, async |shared| {
+                        op.access
+                            .sensor_dpis
+                            .write(&shared, DpiTarget::Value(dpi))
+                            .await
                     })
                     .await;
-                    log_outcome(index, "DPI write", result, |()| {
+                    log_outcome(index, "DPI write", result, |_written| {
                         debug!(index, %dpi, "DPI written to device");
                     });
                 }
@@ -1367,17 +1404,18 @@ pub(crate) fn restore_dpi_in_background(
                 &ticket,
                 &turn,
                 || async move {
-                    let Some(dpi) = restore() else {
-                        return Ok(Some(None));
-                    };
+                    let target = restore().map_or(DpiTarget::Default, DpiTarget::Value);
                     let started = tokio::time::Instant::now();
                     let shared = op.resolve()?;
-                    openlogi_hid::set_dpi_on(&shared, dpi).await?;
+                    let dpi = op.access
+                        .sensor_dpis
+                        .write(&shared, target)
+                        .await?;
                     if let Some(on) = led {
                         show_precision_led(&shared, on, started).await;
                     }
                     before.clear();
-                    Ok(Some(Some(dpi)))
+                    Ok(Some(dpi))
                 },
                 || async { Ok(None) },
             )
@@ -1390,7 +1428,10 @@ pub(crate) fn restore_dpi_in_background(
                     debug!(index, %dpi, "DPI restored");
                     on_restored();
                 }
-                Some(None) => debug!(index, "no DPI to restore"),
+                Some(None) => {
+                    warn!(index, "mouse reports no default DPI — DPI left as it is; set a DPI to leave the shifted one");
+                    on_restored();
+                }
                 None => debug!(index, "DPI restore superseded by a newer write"),
             });
             if failed {
@@ -1417,6 +1458,7 @@ pub(crate) fn step_dpi_in_background(
         "DPI step",
         move |op| async move {
             let recheck = ticket.clone();
+            let sensor_dpis = op.access.sensor_dpis.clone();
             timed_in_turn(
                 &op,
                 &ticket,
@@ -1434,7 +1476,7 @@ pub(crate) fn step_dpi_in_background(
                     *picked_by_step
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner) = Some(dpi);
-                    openlogi_hid::set_dpi_on(&shared, dpi).await?;
+                    sensor_dpis.write(&shared, DpiTarget::Value(dpi)).await?;
                     if let Some(on) = led {
                         show_precision_led(&shared, on, started).await;
                     }
@@ -1612,13 +1654,13 @@ mod tests {
             registry: registry.clone(),
             receiver_access: receiver_access.clone(),
             device_io: device_io.clone(),
-            transport_turns: TransportTurns::default(),
+            ..crate::test_support::device_access()
         }
         .op(route)
     }
 
     fn lead(unit: u32) -> LeadCookie {
-        LeadCookie::for_unit_id(unit.to_be_bytes()).expect("a nonzero unit ID")
+        LeadCookie::for_unit_id(unit.to_be_bytes().into()).expect("a nonzero unit ID")
     }
 
     #[test]
@@ -2056,11 +2098,10 @@ mod tests {
         let published = publish_direct_mouse().await;
         let turns = TransportTurns::default();
         let access = DeviceAccess {
-            channel: std::sync::Arc::new(RwLock::new(None)),
             registry: published.registry.clone(),
-            receiver_access: ReceiverAccess::default(),
             device_io: published.device_io.clone(),
             transport_turns: turns.clone(),
+            ..crate::test_support::device_access()
         };
         let turn = turns.turn_for(&published.route);
         let held = turn.lock().await;
@@ -2118,11 +2159,11 @@ mod tests {
         let turns = TransportTurns::default();
         let receiver_access = ReceiverAccess::default();
         let access = DeviceAccess {
-            channel: std::sync::Arc::new(RwLock::new(None)),
             registry: published.registry.clone(),
             receiver_access: receiver_access.clone(),
             device_io: published.device_io.clone(),
             transport_turns: turns.clone(),
+            ..crate::test_support::device_access()
         };
         let turn = turns.turn_for(&published.route);
         let held = turn.lock().await;
@@ -2161,7 +2202,7 @@ mod tests {
                     "unit:00000001",
                 )
                 .expect("fixture is a physical key"),
-                config_key: "mouse",
+                config_key: &ConfigKey::legacy_model("mouse"),
                 route: route.clone(),
                 layout: None,
             },
@@ -2188,11 +2229,11 @@ mod tests {
         let turns = TransportTurns::default();
         let receiver_access = ReceiverAccess::default();
         let access = DeviceAccess {
-            channel: std::sync::Arc::new(RwLock::new(None)),
             registry: published.registry.clone(),
             receiver_access: receiver_access.clone(),
             device_io: published.device_io.clone(),
             transport_turns: turns.clone(),
+            ..crate::test_support::device_access()
         };
         let (publish, plans) =
             tokio::sync::watch::channel(wheel_publication(&published.route, false));
@@ -2265,11 +2306,11 @@ mod tests {
         let turns = TransportTurns::default();
         let receiver_access = ReceiverAccess::default();
         let access = DeviceAccess {
-            channel: std::sync::Arc::new(RwLock::new(None)),
             registry: published.registry.clone(),
             receiver_access: receiver_access.clone(),
             device_io: published.device_io.clone(),
             transport_turns: turns.clone(),
+            ..crate::test_support::device_access()
         };
         let plans = no_capture_plans();
         let wheel_order = WriteOrder::default();
@@ -2356,11 +2397,9 @@ mod tests {
         .await;
         let (_io, gate) = openlogi_hid::device_io_channel();
         let access = DeviceAccess {
-            channel: Arc::new(RwLock::new(None)),
             registry,
-            receiver_access: ReceiverAccess::default(),
             device_io: gate,
-            transport_turns: TransportTurns::default(),
+            ..crate::test_support::device_access()
         };
         let result = tokio::time::timeout(
             WRITE_TIMEOUT,
@@ -2448,10 +2487,11 @@ mod tests {
         let node = |id: NodeId, presence: NodePresence, channel: &str| ReplayNode {
             info: NodeInfo {
                 id,
-                vendor_id: 0x046d,
-                product_id: 0xb35b,
-                usage_page: 0xff00,
-                usage_id: 0x0002,
+                usb: UsbId::logitech(0xb35b),
+                usage: HidUsage {
+                    page: 0xff00,
+                    id: 0x0002,
+                },
                 name: "Replay Mouse".to_string(),
                 manufacturer: Some("Logitech".to_string()),
                 serial_number: None,

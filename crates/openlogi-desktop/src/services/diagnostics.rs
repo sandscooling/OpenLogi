@@ -196,6 +196,7 @@ mod collect_devices_tests {
     use openlogi_core::config::Config;
     use openlogi_core::device::{
         DeviceInventory, DeviceKind, DeviceModelInfo, DeviceTransports, PairedDevice, ReceiverInfo,
+        UnitId,
     };
 
     use super::{ConnectionKind, collect_devices};
@@ -228,7 +229,7 @@ mod collect_devices_tests {
                 model_info: Some(DeviceModelInfo {
                     entity_count: 0,
                     serial_number: None,
-                    unit_id: [0; 4],
+                    unit_id: UnitId::UNKNOWN,
                     transports: DeviceTransports::default(),
                     model_ids: [0; 3],
                     extended_model_id: 0,
@@ -262,7 +263,7 @@ mod collect_devices_tests {
             let resolver = AssetResolver::new();
             let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
             let mut state =
-                AppState::new(Sources::in_memory(Config::ephemeral(), &resolver, commands));
+                AppState::new(Sources::in_memory(Config::default(), &resolver, commands));
             let _ = state.refresh_inventories(&inventories, &[], &resolver, &[]);
             state.store_inventory_snapshot(&inventories);
 

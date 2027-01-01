@@ -13,8 +13,7 @@ fn g913_asset(depot: &str, display_name: &str) -> ResolvedAsset {
         hero_image_path: None,
         glow: None,
         metadata: Metadata { images: Vec::new() },
-        png_width: 3600,
-        png_height: 1125,
+        image_size: crate::services::assets::ImageSize::new(3600, 1125),
         side_view: None,
     }
 }
@@ -50,7 +49,7 @@ fn the_g913_render_shows_its_f_row_and_the_gaming_cluster_only_once_taken_over()
         .iter()
         .map(|key| {
             KeyTarget::FunctionKey(openlogi_core::config::KeyTrigger {
-                keycode: key.keycode(),
+                key: *key,
                 modifiers: openlogi_core::config::KeyModifiers::default(),
             })
         })
@@ -176,7 +175,7 @@ fn m_key_row_takes_a_lane_of_its_own(mode: GamingKeyMode) {
     // F1–F4 sit under M1–M3 and MR; profile mode shows no MR over F4.
     for f_key in &FunctionKey::ALL[1..=m_row.len()] {
         let target = KeyTarget::FunctionKey(openlogi_core::config::KeyTrigger {
-            keycode: f_key.keycode(),
+            key: *f_key,
             modifiers: openlogi_core::config::KeyModifiers::default(),
         });
         assert_eq!(
@@ -283,7 +282,7 @@ fn the_profile_picker_wins_over_a_selected_m_key_card(cx: &mut gpui::TestAppCont
         let resolver = AssetResolver::new();
         let state = cx.new(|_| {
             AppState::new(Sources::in_memory(
-                openlogi_core::config::Config::ephemeral(),
+                openlogi_core::config::Config::default(),
                 &resolver,
                 commands,
             ))
@@ -311,7 +310,7 @@ fn g915_state(path: &std::path::Path) -> AppState {
     let (config, file) = ConfigFile::load_from_path(path).unwrap();
     let resolver = AssetResolver::new();
     let (commands, _) = tokio::sync::mpsc::unbounded_channel();
-    let mut inventory = crate::state::tests::direct_inventory([0x4f, 0x4c, 0x44, 0x07]);
+    let mut inventory = crate::state::tests::direct_inventory([0x4f, 0x4c, 0x44, 0x07].into());
     inventory.paired[0].kind = DeviceKind::Keyboard;
     inventory.paired[0].capabilities = Some(openlogi_core::device::Capabilities {
         g_keys: true,
@@ -356,12 +355,22 @@ fn a_named_profile_labels_its_m_key_card_and_a_blank_name_clears_it() {
     assert_eq!(card(&state).as_ref(), "Work");
     let saved = openlogi_core::config::Config::load_from_path(&path).unwrap();
     let key = "unit:4f4c4407";
-    assert_eq!(saved.g_key_profile_name(key, GKeyProfile::M2), Some("Work"));
+    assert_eq!(
+        saved
+            .device(&ConfigKey::legacy_model(key))
+            .g_key_profile_name(GKeyProfile::M2),
+        Some("Work")
+    );
 
     let _ = state.commit_g_key_profile_name(GKeyProfile::M2, "   ");
     assert_eq!(card(&state).as_ref(), "G1-G5 profile M2");
     let saved = openlogi_core::config::Config::load_from_path(&path).unwrap();
-    assert_eq!(saved.g_key_profile_name(key, GKeyProfile::M2), None);
+    assert_eq!(
+        saved
+            .device(&ConfigKey::legacy_model(key))
+            .g_key_profile_name(GKeyProfile::M2),
+        None
+    );
 }
 
 #[gpui::test]
@@ -376,7 +385,7 @@ fn a_mode_change_drops_the_selection_and_its_draft(cx: &mut gpui::TestAppContext
         .expect("G1 shows")
         .target;
     let (state, _commands) =
-        crate::state::tests::state_with_inventory(openlogi_core::config::Config::ephemeral(), &[]);
+        crate::state::tests::state_with_inventory(openlogi_core::config::Config::default(), &[]);
     cx.update(|cx| {
         gpui_kit::init(cx);
         let state = cx.new(|_| state);

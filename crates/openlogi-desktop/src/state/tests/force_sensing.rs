@@ -18,7 +18,7 @@ pub(crate) const PANEL: ForceSensingInfo = ForceSensingInfo {
 };
 
 fn mouse_inventory(force_sensing: bool) -> DeviceInventory {
-    let mut inventory = direct_inventory([0xa3, 0x93, 0xca, 0xe0]);
+    let mut inventory = direct_inventory([0xa3, 0x93, 0xca, 0xe0].into());
     inventory.paired[0]
         .capabilities
         .as_mut()
@@ -94,8 +94,8 @@ fn reloads(commands: &[Command]) -> usize {
 fn installed(
     reading: ForceSensingInfo,
     cx: &mut gpui::TestAppContext,
-) -> (DeviceKey, tokio::sync::mpsc::UnboundedReceiver<Command>) {
-    let (state, mut receiver) = mouse_state(true, Config::ephemeral());
+) -> (ConfigKey, tokio::sync::mpsc::UnboundedReceiver<Command>) {
+    let (state, mut receiver) = mouse_state(true, Config::default());
     let key = state.current_record().expect("mouse").device_key();
     install(state, cx);
     answer_force_read(&mut receiver, reading);
@@ -112,7 +112,12 @@ fn current_load(cx: &mut gpui::TestAppContext) -> ForceSensingLoad {
 }
 
 fn saved(cx: &mut gpui::TestAppContext) -> Option<u16> {
-    with_state(cx, |state| state.config.force_sensing(KNOWN_MOUSE_KEY))
+    with_state(cx, |state| {
+        state
+            .config
+            .device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY))
+            .force_sensing
+    })
 }
 
 fn refused(cx: &mut gpui::TestAppContext) -> bool {
@@ -198,14 +203,20 @@ fn a_release_is_inert_while_the_device_does_not_let_the_force_change(
 
 #[test]
 fn a_device_without_a_force_sensing_button_is_neither_read_nor_written() {
-    let (mut state, mut receiver) = mouse_state(false, Config::ephemeral());
+    let (mut state, mut receiver) = mouse_state(false, Config::default());
     drain(&mut receiver);
     assert!(!state.current_force_sensing_supported());
 
     let _ = state.commit_force_sensing(6000);
 
     assert!(drain(&mut receiver).is_empty());
-    assert_eq!(state.config.force_sensing(KNOWN_MOUSE_KEY), None);
+    assert_eq!(
+        state
+            .config
+            .device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY))
+            .force_sensing,
+        None
+    );
 }
 
 #[gpui::test]
@@ -331,7 +342,7 @@ fn a_reconnect_clears_a_refusal_and_reads_the_device_again(cx: &mut gpui::TestAp
             name: "Bolt Receiver".to_string(),
             vendor_id: 0x046d,
             product_id: 0xc548,
-            unique_id: Some("82839805".to_string()),
+            unique_id: Some("82839805".into()),
         };
         inventory.paired[0].slot = 1;
         inventory.paired[0].online = online;
@@ -348,7 +359,7 @@ fn a_reconnect_clears_a_refusal_and_reads_the_device_again(cx: &mut gpui::TestAp
     let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let state = AppState::new(Sources {
         inventories: &[on_receiver(true)],
-        ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
+        ..Sources::in_memory(Config::default(), &resolver, commands)
     });
     let key = state.current_record().expect("mouse").device_key();
     install(state, cx);
@@ -445,7 +456,7 @@ fn nothing_resets_at_the_default_or_without_a_changeable_reading(cx: &mut gpui::
 
 #[gpui::test]
 fn nothing_resets_while_the_reading_is_on_its_way(cx: &mut gpui::TestAppContext) {
-    let (state, mut receiver) = mouse_state(true, Config::ephemeral());
+    let (state, mut receiver) = mouse_state(true, Config::default());
     install(state, cx);
     assert!(matches!(current_load(cx), Load::Loading | Load::Unknown));
     assert_eq!(

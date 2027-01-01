@@ -56,9 +56,11 @@ fn the_hardcoded_default_is_used_with_neither_a_live_read_nor_a_configured_value
 #[test]
 fn the_persisted_config_value_is_shown_before_the_live_read_resolves() {
     let mut state = state_with_a_known_mouse();
-    state
-        .config
-        .edit(|config| config.set_dpi(KNOWN_MOUSE_KEY, Dpi::new(400)));
+    state.config.edit(|config| {
+        config.edit_device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY), |device| {
+            device.dpi = Some(Dpi::new(400));
+        });
+    });
 
     assert_eq!(
         state.dpi_for_current(),
@@ -78,10 +80,12 @@ fn the_hardcoded_default_is_shown_with_neither_a_live_read_nor_a_configured_valu
 const SAVED: Dpi = Dpi::new(800);
 
 fn mouse_with_a_saved_dpi() -> (AppState, tokio::sync::mpsc::UnboundedReceiver<Command>) {
-    let mut config = Config::ephemeral();
-    config.set_dpi(KNOWN_MOUSE_KEY, SAVED);
+    let mut config = Config::default();
+    config.edit_device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY), |device| {
+        device.dpi = Some(SAVED);
+    });
     let (state, mut receiver) =
-        state_with_inventory(config, &[direct_inventory([0xa3, 0x93, 0xca, 0xe0])]);
+        state_with_inventory(config, &[direct_inventory([0xa3, 0x93, 0xca, 0xe0].into())]);
     drain(&mut receiver);
     (state, receiver)
 }
@@ -121,7 +125,7 @@ fn commit(
     *write
 }
 
-fn mouse_key(state: &AppState) -> DeviceKey {
+fn mouse_key(state: &AppState) -> ConfigKey {
     state
         .current_record()
         .expect("the mouse is selected")
@@ -135,19 +139,41 @@ fn a_commit_writes_the_mouse_and_saves_nothing_before_it_answers() {
     commit(&mut state, &mut receiver, Dpi::new(1600));
 
     assert_eq!(state.dpi(), Dpi::new(1600), "the editor shows the request");
-    assert_eq!(state.config.dpi(KNOWN_MOUSE_KEY), Some(SAVED));
+    assert_eq!(
+        state
+            .config
+            .device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY))
+            .dpi,
+        Some(SAVED)
+    );
 }
 
 #[test]
 fn a_dpi_the_mouse_took_is_saved_and_the_agent_reloads() {
     let (mut state, mut receiver) = mouse_with_a_saved_dpi();
     let key = mouse_key(&state);
+    let route = state.current_record().unwrap().route_key.clone();
+    state.config.edit(|config| {
+        config.edit_device(&key, |device| {
+            device.links.get_mut(&route).unwrap().overrides.dpi = Some(Dpi::new(400));
+        });
+    });
     let write = commit(&mut state, &mut receiver, Dpi::new(1600));
 
     let events = state.apply_dpi_written(&key, write, Dpi::new(1600), Ok(()));
 
-    assert_eq!(events, [StateEvent::DpiChanged(key)]);
-    assert_eq!(state.config.dpi(KNOWN_MOUSE_KEY), Some(Dpi::new(1600)));
+    assert_eq!(events, [StateEvent::DpiChanged(key.clone())]);
+    assert_eq!(
+        state
+            .config
+            .device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY))
+            .dpi,
+        Some(Dpi::new(1600))
+    );
+    assert_eq!(
+        state.config.device(&key).effective_dpi(&route),
+        Some(Dpi::new(1600))
+    );
     assert_eq!(state.dpi(), Dpi::new(1600));
     assert!(matches!(
         drain(&mut receiver).as_slice(),
@@ -171,8 +197,20 @@ fn a_dpi_the_mouse_did_not_apply_is_not_saved() {
         Err(WriteError::DpiNotApplied { requested, actual }),
     );
 
-    assert_ne!(state.config.dpi(KNOWN_MOUSE_KEY), Some(requested));
-    assert_eq!(state.config.dpi(KNOWN_MOUSE_KEY), Some(SAVED));
+    assert_ne!(
+        state
+            .config
+            .device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY))
+            .dpi,
+        Some(requested)
+    );
+    assert_eq!(
+        state
+            .config
+            .device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY))
+            .dpi,
+        Some(SAVED)
+    );
     assert_eq!(
         state.dpi(),
         actual,
@@ -195,7 +233,13 @@ fn a_dpi_the_mouse_refused_is_not_saved() {
         Err(WriteError::DpiUnsupported { requested }),
     );
 
-    assert_eq!(state.config.dpi(KNOWN_MOUSE_KEY), Some(SAVED));
+    assert_eq!(
+        state
+            .config
+            .device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY))
+            .dpi,
+        Some(SAVED)
+    );
     assert_eq!(
         state.dpi(),
         SAVED,
@@ -217,7 +261,13 @@ fn a_write_that_did_not_reach_the_mouse_is_not_saved() {
         Err(WriteError::DeviceUnreachable { index: 0xff }),
     );
 
-    assert_eq!(state.config.dpi(KNOWN_MOUSE_KEY), Some(SAVED));
+    assert_eq!(
+        state
+            .config
+            .device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY))
+            .dpi,
+        Some(SAVED)
+    );
     assert_eq!(state.dpi(), SAVED);
 }
 
@@ -232,7 +282,13 @@ fn an_older_answer_leaves_the_newer_request_on_screen() {
     let _ = state.apply_dpi_written(&key, first, Dpi::new(1600), Ok(()));
 
     assert_eq!(state.dpi(), Dpi::new(2400));
-    assert_eq!(state.config.dpi(KNOWN_MOUSE_KEY), Some(Dpi::new(1600)));
+    assert_eq!(
+        state
+            .config
+            .device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY))
+            .dpi,
+        Some(Dpi::new(1600))
+    );
 
     let _ = state.apply_dpi_written(
         &key,
@@ -244,7 +300,10 @@ fn an_older_answer_leaves_the_newer_request_on_screen() {
     );
 
     assert_eq!(
-        state.config.dpi(KNOWN_MOUSE_KEY),
+        state
+            .config
+            .device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY))
+            .dpi,
         Some(Dpi::new(1600)),
         "the mouse took the first write and refused the second"
     );
@@ -259,7 +318,13 @@ fn a_late_older_answer_cannot_replace_a_newer_saved_dpi() {
     let second = commit(&mut state, &mut receiver, Dpi::new(2400));
     let _ = state.apply_dpi_written(&key, second, Dpi::new(2400), Ok(()));
     let _ = state.apply_dpi_written(&key, first, Dpi::new(1600), Ok(()));
-    assert_eq!(state.config.dpi(KNOWN_MOUSE_KEY), Some(Dpi::new(2400)));
+    assert_eq!(
+        state
+            .config
+            .device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY))
+            .dpi,
+        Some(Dpi::new(2400))
+    );
     assert_eq!(state.dpi(), Dpi::new(2400));
 }
 
@@ -326,7 +391,10 @@ fn shown_and_saved(cx: &gpui::TestAppContext) -> (Dpi, Dpi, Option<Dpi>) {
         (
             state.dpi(),
             state.dpi_for_current(),
-            state.config.dpi(KNOWN_MOUSE_KEY),
+            state
+                .config
+                .device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY))
+                .dpi,
         )
     })
 }
@@ -397,7 +465,7 @@ fn selected(
     let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let state = AppState::new(Sources {
         inventories: &[inventory],
-        ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
+        ..Sources::in_memory(Config::default(), &resolver, commands)
     });
     drain(&mut receiver);
     assert!(
@@ -447,7 +515,7 @@ fn a_keyboard_is_not_asked_for_its_dpi(cx: &mut gpui::TestAppContext) {
 
 #[gpui::test]
 fn an_unprobed_mouse_is_asked_for_its_dpi(cx: &mut gpui::TestAppContext) {
-    let mut inventory = direct_inventory([0xa3, 0x93, 0xca, 0xe0]);
+    let mut inventory = direct_inventory([0xa3, 0x93, 0xca, 0xe0].into());
     inventory.paired[0].capabilities = None;
     let (state, receiver) = selected(inventory);
     assert!(state.current_dpi_supported());
@@ -464,7 +532,7 @@ fn an_unprobed_mouse_is_asked_for_its_dpi(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn a_probed_mouse_without_adjustable_dpi_is_not_read(cx: &mut gpui::TestAppContext) {
     assert!(state_with_a_known_mouse().current_dpi_supported());
-    let mut inventory = direct_inventory([0xa3, 0x93, 0xca, 0xe0]);
+    let mut inventory = direct_inventory([0xa3, 0x93, 0xca, 0xe0].into());
     inventory.paired[0].capabilities = Some(Capabilities::from_feature_ids(&[0x1b04, 0x2121]));
     let (state, receiver) = selected(inventory);
     assert!(!state.current_dpi_supported());
@@ -473,4 +541,131 @@ fn a_probed_mouse_without_adjustable_dpi_is_not_read(cx: &mut gpui::TestAppConte
         dpi_read_on_install(state, receiver, cx),
         (false, DpiLoad::Unknown)
     );
+}
+
+#[gpui::test]
+fn device_changes_fence_pending_dpi_and_rate_reads_and_receipts(cx: &mut gpui::TestAppContext) {
+    use openlogi_core::hid::{ReportRate, ReportRateInfo};
+    let mut inventory = direct_inventory([0xa3, 0x93, 0xca, 0xe0].into());
+    inventory.paired[0]
+        .capabilities
+        .as_mut()
+        .unwrap()
+        .report_rate = true;
+    let (state, mut receiver) = state_with_inventory(Config::default(), &[inventory.clone()]);
+    let key = mouse_key(&state);
+    let route = state.current_record().unwrap().route.clone().unwrap();
+    install_reads(state, cx);
+    let take = |receiver: &mut tokio::sync::mpsc::UnboundedReceiver<Command>| {
+        let (mut dpi, mut rate) = (None, None);
+        for command in drain(receiver) {
+            match command {
+                Command::ReadDpi(read) => dpi = Some(read),
+                Command::ReadReportRate(read) => rate = Some(read),
+                _ => {}
+            }
+        }
+        (dpi.expect("DPI read"), rate.expect("report-rate read"))
+    };
+    let dpi = |current| DpiInfo {
+        current: Dpi::new(current),
+        capabilities: DpiCapabilities::new(vec![800, 1600, 3200]).unwrap(),
+    };
+    let rate = |current| ReportRateInfo {
+        current: ReportRate::new(current),
+        supported: [125, 500, 1000].map(ReportRate::new).to_vec(),
+    };
+    let (old_dpi, old_rate) = take(&mut receiver);
+    inventory.paired[0].settings_revision = 1;
+    cx.update(|cx| {
+        AppState::apply(cx, |state| {
+            state.refresh_inventories(&[inventory.clone()], &[], &AssetResolver::new(), &[])
+        });
+    });
+    cx.run_until_parked();
+    let (fresh_dpi, fresh_rate) = take(&mut receiver);
+    fresh_dpi.reply.send(Ok(dpi(3200))).unwrap();
+    fresh_rate.reply.send(Ok(rate(1000))).unwrap();
+    let _ = old_dpi.reply.send(Ok(dpi(800)));
+    let _ = old_rate.reply.send(Ok(rate(125)));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let state = AppState::try_read(cx).unwrap();
+        assert_eq!(state.dpi(), Dpi::new(3200));
+        assert_eq!(
+            state.current_report_rate_load(),
+            Load::Ready(Arc::new(rate(1000)))
+        );
+    });
+
+    cx.update(|cx| {
+        AppState::apply(cx, |state| state.commit_dpi(Dpi::new(1600)));
+        AppState::apply(cx, |state| {
+            state.write_report_rate(ReportRate::new(500), rate(500).supported)
+        });
+    });
+    let (mut dpi_write, mut rate_write) = (None, None);
+    for command in drain(&mut receiver) {
+        match command {
+            Command::SetDpi(write) => dpi_write = Some(write.write),
+            Command::SetReportRate(write) => rate_write = Some(write.write),
+            _ => {}
+        }
+    }
+    inventory.paired[0].settings_revision = 2;
+    cx.update(|cx| {
+        AppState::apply(cx, |state| {
+            state.refresh_inventories(&[inventory.clone()], &[], &AssetResolver::new(), &[])
+        });
+    });
+    cx.run_until_parked();
+    let (fresh_dpi, fresh_rate) = take(&mut receiver);
+    fresh_dpi.reply.send(Ok(dpi(800))).unwrap();
+    fresh_rate.reply.send(Ok(rate(125))).unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        AppState::apply(cx, |state| {
+            state.apply_dpi_written(&key, dpi_write.unwrap(), Dpi::new(1600), Ok(()))
+        });
+        AppState::apply(cx, |state| {
+            state.apply_report_rate_written(&key, &route, rate_write.unwrap(), Ok(rate(500)))
+        });
+    });
+    cx.run_until_parked();
+    let (fresh_dpi, fresh_rate) = take(&mut receiver);
+    fresh_dpi.reply.send(Ok(dpi(800))).unwrap();
+    fresh_rate.reply.send(Ok(rate(125))).unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let state = AppState::try_read(cx).unwrap();
+        assert_eq!(state.dpi(), Dpi::new(800));
+        assert_eq!(
+            state.current_report_rate_load(),
+            Load::Ready(Arc::new(rate(125)))
+        );
+    });
+}
+
+#[gpui::test]
+fn a_mouse_reconnecting_on_the_same_route_reloads_its_dpi(cx: &mut gpui::TestAppContext) {
+    let mut inventory = direct_inventory([0xa3, 0x93, 0xca, 0xe0].into());
+    let (state, mut receiver) = state_with_inventory(Config::default(), &[inventory.clone()]);
+    install_reads(state, cx);
+    answer_dpi_read(&mut receiver, Dpi::new(3200), &[800, 1600, 3200]);
+    cx.run_until_parked();
+    for online in [false, true] {
+        inventory.paired[0].online = online;
+        cx.update(|cx| {
+            AppState::apply(cx, |state| {
+                state.refresh_inventories(&[inventory.clone()], &[], &AssetResolver::new(), &[])
+            });
+        });
+        cx.run_until_parked();
+    }
+    answer_dpi_read(&mut receiver, Dpi::new(1600), &[800, 1600, 3200]);
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let state = AppState::try_read(cx).unwrap();
+        assert_eq!(state.dpi(), Dpi::new(1600));
+    });
 }

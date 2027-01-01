@@ -14,6 +14,7 @@ use std::str::FromStr;
 
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 
+use crate::app::AppProfileKey;
 use crate::binding::{ButtonId, ChordId};
 
 /// A typed table key, and the word for it in a load error.
@@ -46,13 +47,13 @@ where
 /// guard on every inner table.
 pub(super) fn deserialize_keyed_maps_by_app<'de, D, K, V>(
     deserializer: D,
-) -> Result<BTreeMap<String, BTreeMap<K, V>>, D::Error>
+) -> Result<BTreeMap<AppProfileKey, BTreeMap<K, V>>, D::Error>
 where
     D: Deserializer<'de>,
     K: TableKey,
     V: Deserialize<'de>,
 {
-    let maps = BTreeMap::<String, KeyedMap<K, V>>::deserialize(deserializer)?;
+    let maps = BTreeMap::<AppProfileKey, KeyedMap<K, V>>::deserialize(deserializer)?;
     Ok(maps.into_iter().map(|(app, map)| (app, map.0)).collect())
 }
 

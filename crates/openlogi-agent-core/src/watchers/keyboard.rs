@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use openlogi_core::binding::{Binding, ButtonId, GKeyProfile, GridKey};
 use openlogi_core::bindings::{GamingPress, gaming_press};
-use openlogi_core::config::GamingKeyMode;
+use openlogi_core::config::{ConfigKey, GamingKeyMode};
 use openlogi_hid::reprog_controls::ControlId;
 use openlogi_hid::{
     CaptureHost, CaptureSessionOutcome, CaptureSessionStop, CapturedInput, DeviceRoute,
@@ -46,15 +46,18 @@ mod rearm;
 /// session diverts (or observes) that key in place as the app comes to the
 /// front, and hands it back when the app leaves; the keys that stay diverted
 /// are not written (#2140). Bindings that only change an already-captured
-/// key's action hot-swap without touching firmware. Only a different route
-/// restarts the session.
+/// key's action hot-swap without touching firmware. Only a different route or a
+/// system resume restarts the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyboardSpec {
     /// Settings adoption may change this without cycling an unchanged hardware
     /// target.
-    pub config_key: String,
+    pub config_key: ConfigKey,
     /// HID++ route of the keyboard.
     pub route: DeviceRoute,
+    /// System resumes so far. The machine's sleep can lose the `0x1d4b` broadcast
+    /// that would re-arm a running session, so a resume restarts it.
+    pub resumes: u64,
     /// As inventory last saw it. Paces arming only: a running session outlives
     /// the keyboard's naps.
     pub online: bool,
@@ -81,19 +84,21 @@ pub type SharedKeyboardSpecs = watch::Receiver<Arc<Vec<KeyboardSpec>>>;
 #[derive(Clone, PartialEq, Eq)]
 struct KeyboardTarget {
     route: DeviceRoute,
+    resumes: u64,
 }
 
 impl KeyboardTarget {
     fn for_spec(spec: &KeyboardSpec) -> Self {
         Self {
             route: spec.route.clone(),
+            resumes: spec.resumes,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct KeyboardDispatchPlan {
-    config_key: String,
+    config_key: ConfigKey,
     bindings: BTreeMap<ButtonId, Binding>,
     gaming_mode: GamingKeyMode,
     keys: KeyboardWanted,
@@ -453,6 +458,7 @@ impl CaptureManager for KeyboardManagerState {
         &self,
         requests: &ReceiverRequestState,
         device_io_allowed: bool,
+        _published: &Self::Published,
     ) -> Option<tokio::time::Instant> {
         next_deadline(requests, device_io_allowed, &self.slots, &self.rearm)
     }

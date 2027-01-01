@@ -2,8 +2,9 @@ use super::callout_layout::{CalloutLayout, CardRect, callout_layout, side_bands_
 use super::key_points::{KeyPoint, key_slots, photo_key_shape};
 use super::*;
 use crate::ui::callouts::routes_cross;
+use gpui::point;
 use openlogi_assets::{Assignment, ImageEntry, Metadata, Origin, Point};
-use openlogi_core::binding::{ButtonId, Cid, GridKey};
+use openlogi_core::binding::{ButtonId, Cid, GridKey, WorkflowStep};
 use openlogi_core::config::FunctionKey;
 use openlogi_core::device::DeviceKind;
 use openlogi_core::hid::{DeviceRoute, KeypadDescriptor};
@@ -707,8 +708,7 @@ fn legacy_asset(
                 assignments,
             }],
         },
-        png_width: png.0,
-        png_height: png.1,
+        image_size: crate::services::assets::ImageSize::new(png.0, png.1),
         side_view: None,
     }
 }
@@ -743,8 +743,7 @@ fn asset_with_controls(controls: &[(u16, f32, f32)]) -> ResolvedAsset {
                     .collect(),
             }],
         },
-        png_width: 1872,
-        png_height: 728,
+        image_size: crate::services::assets::ImageSize::new(1872, 728),
         side_view: None,
     }
 }
@@ -788,8 +787,7 @@ fn keypad_marker_asset() -> ResolvedAsset {
                 assignments,
             }],
         },
-        png_width: 935,
-        png_height: 1105,
+        image_size: crate::services::assets::ImageSize::new(935, 1105),
         side_view: None,
     }
 }
@@ -798,8 +796,7 @@ fn keypad_marker_asset() -> ResolvedAsset {
 fn stock_keypad_asset(png: (u32, u32)) -> ResolvedAsset {
     ResolvedAsset {
         metadata: Metadata { images: Vec::new() },
-        png_width: png.0,
-        png_height: png.1,
+        image_size: crate::services::assets::ImageSize::new(png.0, png.1),
         ..keypad_marker_asset()
     }
 }
@@ -865,7 +862,7 @@ fn install_state(cx: &mut gpui::TestAppContext) {
         let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let state = cx.new(|_| {
             AppState::new(crate::state::Sources::in_memory(
-                openlogi_core::config::Config::ephemeral(),
+                openlogi_core::config::Config::default(),
                 &resolver,
                 commands,
             ))
@@ -926,12 +923,79 @@ fn selecting_a_key_leaves_the_board_where_it_was(cx: &mut gpui::TestAppContext) 
 }
 
 #[gpui::test]
+fn a_saved_workflow_exposes_editable_step_fields(cx: &mut gpui::TestAppContext) {
+    fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        redraw(cx);
+    }
+
+    let _locale = crate::services::i18n::LOCALE_LOCK.lock().unwrap();
+    let (view, cx) = keys_tab(cx);
+    let target = function_target(1);
+    cx.update(|_, cx| {
+        AppState::apply(cx, |state| {
+            commit_key_action(
+                state,
+                &target,
+                Some(Action::Workflow(vec![
+                    WorkflowStep::TypeText("first".into()),
+                    WorkflowStep::Delay { millis: 137 },
+                    WorkflowStep::RunShellCommand("echo third".into()),
+                ])),
+            )
+        });
+    });
+    view.update(cx, |view, cx| view.select_key(Some(target.clone()), cx));
+    open_key_editor(&view, PowerUserKind::Workflow, cx);
+    redraw(cx);
+
+    click(cx, "workflow-step-input-0");
+    cx.simulate_input(" edited");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("second");
+    redraw(cx);
+    assert!(cx.debug_bounds("workflow-step-input-0").is_some());
+    click(cx, "workflow-up-1");
+    assert!(
+        cx.debug_bounds("workflow-step-input-1").unwrap().top()
+            < cx.debug_bounds("workflow-step-input-0").unwrap().top()
+    );
+    click(cx, "workflow-remove-2");
+    assert!(cx.debug_bounds("workflow-step-input-2").is_none());
+    click(cx, "workflow-save");
+    let expected = Some(Action::Workflow(vec![
+        WorkflowStep::Delay { millis: 137 },
+        WorkflowStep::TypeText("first edited\nsecond".into()),
+    ]));
+    cx.update(|_, cx| {
+        assert_eq!(
+            bound_action(AppState::try_read(cx).unwrap(), &target),
+            expected
+        );
+    });
+    view.read_with(cx, |view, _| assert_eq!(view.active_editor_kind(), None));
+
+    open_key_editor(&view, PowerUserKind::Workflow, cx);
+    redraw(cx);
+    click(cx, "workflow-remove-0");
+    click(cx, "workflow-cancel");
+    cx.update(|_, cx| {
+        assert_eq!(
+            bound_action(AppState::try_read(cx).unwrap(), &target),
+            expected
+        );
+    });
+    view.read_with(cx, |view, _| assert_eq!(view.active_editor_kind(), None));
+}
+
+#[gpui::test]
 fn changing_devices_drops_selection_even_when_the_key_still_exists(cx: &mut gpui::TestAppContext) {
     let _locale = crate::services::i18n::LOCALE_LOCK.lock().unwrap();
     let (view, cx) = keys_tab(cx);
     let (first, _commands) = crate::state::tests::state_with_inventory(
-        openlogi_core::config::Config::ephemeral(),
-        &[crate::state::tests::direct_inventory([1, 2, 3, 4])],
+        openlogi_core::config::Config::default(),
+        &[crate::state::tests::direct_inventory([1, 2, 3, 4].into())],
     );
     cx.update(|_, cx| {
         let state = cx.new(|_| first);
@@ -948,8 +1012,8 @@ fn changing_devices_drops_selection_even_when_the_key_still_exists(cx: &mut gpui
     assert!(cx.debug_bounds("key-editor-text-input").is_some());
 
     let (second, _commands) = crate::state::tests::state_with_inventory(
-        openlogi_core::config::Config::ephemeral(),
-        &[crate::state::tests::direct_inventory([5, 6, 7, 8])],
+        openlogi_core::config::Config::default(),
+        &[crate::state::tests::direct_inventory([5, 6, 7, 8].into())],
     );
     cx.update(|_, cx| {
         let state = cx.new(|_| second);
@@ -1545,6 +1609,11 @@ fn view_with_a_draft_on_page_two(cx: &mut gpui::TestAppContext) -> Entity<Functi
     let (mut state, _commands) = crate::state::tests::keypad_pages::keypad_state();
     let page = KeypadPage::new(2).unwrap();
     let _ = state.commit_keypad_pages(page);
+    let _ = commit_key_action(
+        &mut state,
+        &KeyTarget::grid(GridKey::TopLeft).on_page(page),
+        Some(Action::Workflow(vec![WorkflowStep::Delay { millis: 50 }])),
+    );
     cx.update(|cx| {
         gpui_kit::init(cx);
         let state = cx.new(|_| state);
@@ -1558,7 +1627,7 @@ fn view_with_a_draft_on_page_two(cx: &mut gpui::TestAppContext) -> Entity<Functi
             view.set_keypad_page(page, cx);
             view.select_key(Some(target.clone()), cx);
             view.open_editor_for_target(PowerUserKind::Workflow, target, window, cx);
-            view.push_workflow_step(WorkflowStep::Delay { millis: 50 }, cx);
+            assert_eq!(view.active_editor_kind(), Some(PowerUserKind::Workflow));
         });
     });
     view
@@ -1571,7 +1640,6 @@ fn turning_the_page_drops_a_draft_for_the_old_page(cx: &mut gpui::TestAppContext
         view.update(cx, |view, cx| {
             view.set_keypad_page(KeypadPage::FIRST, cx);
             assert_eq!(view.active_editor_kind(), None);
-            assert!(view.workflow_draft().is_empty());
             assert_eq!(
                 view.highlight.selected,
                 Some(KeyTarget::grid(GridKey::TopLeft))
@@ -1589,27 +1657,31 @@ fn removing_the_edited_page_drops_its_draft(cx: &mut gpui::TestAppContext) {
             view.sync_edit_scope(None);
             assert_eq!(view.keypad_page, KeypadPage::FIRST);
             assert_eq!(view.active_editor_kind(), None);
-            assert!(view.workflow_draft().is_empty());
         });
     });
 }
 
 #[gpui::test]
 fn switching_the_app_profile_drops_a_draft_for_the_old_one(cx: &mut gpui::TestAppContext) {
-    let (state, _commands) = crate::state::tests::keypad_pages::keypad_state();
+    let (mut state, _commands) = crate::state::tests::keypad_pages::keypad_state();
+    let target = KeyTarget::grid(GridKey::TopLeft);
+    let _ = commit_key_action(
+        &mut state,
+        &target,
+        Some(Action::Workflow(vec![WorkflowStep::Delay { millis: 50 }])),
+    );
     cx.update(|cx| {
         gpui_kit::init(cx);
         let state = cx.new(|_| state);
         AppState::set_global(state, cx);
     });
     let (view, cx) = cx.add_window_view(|_, cx| FunctionRowView::new(cx));
-    let target = KeyTarget::grid(GridKey::TopLeft);
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.sync_edit_scope(AppState::try_read(cx));
             view.select_key(Some(target.clone()), cx);
             view.open_editor_for_target(PowerUserKind::Workflow, target.clone(), window, cx);
-            view.push_workflow_step(WorkflowStep::Delay { millis: 50 }, cx);
+            assert_eq!(view.active_editor_kind(), Some(PowerUserKind::Workflow));
         });
 
         AppState::global(cx).update(cx, |state, _| {
@@ -1618,7 +1690,6 @@ fn switching_the_app_profile_drops_a_draft_for_the_old_one(cx: &mut gpui::TestAp
         view.update(cx, |view, cx| {
             view.sync_edit_scope(AppState::try_read(cx));
             assert_eq!(view.active_editor_kind(), None);
-            assert!(view.workflow_draft().is_empty());
             // The key stays selected: only the draft belonged to the profile.
             assert_eq!(view.highlight.selected, Some(target));
         });

@@ -345,6 +345,14 @@ impl Runtime {
                     state.apply_disable_keys_write_result(context, result)
                 });
             }),
+            ipc::GuiUpdate::SmartShiftWritten {
+                key,
+                route,
+                write,
+                result,
+            } => cx.update(|cx| {
+                AppState::smartshift_written(cx, key, route, write, result);
+            }),
             ipc::GuiUpdate::PairingUndeliverable(failure) => {
                 cx.update(|cx| windows::add_device::apply_undeliverable(cx, failure));
             }
@@ -782,7 +790,7 @@ mod tests {
     fn camera(product_id: u16, unique_id: &str) -> Camera {
         Camera {
             name: "MX Brio".into(),
-            unique_id: unique_id.into(),
+            unique_id: unique_id.parse().unwrap(),
             serial_number: None,
             vendor_id: 0x046d,
             product_id,

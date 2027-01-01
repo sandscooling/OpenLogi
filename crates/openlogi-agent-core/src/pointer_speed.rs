@@ -41,12 +41,14 @@
 //! [`Capabilities::pointer`]: openlogi_core::device::Capabilities::pointer
 //! [`Action::TogglePrecisionMode`]: openlogi_core::binding::Action::TogglePrecisionMode
 
+use openlogi_core::config::ConfigKey;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use openlogi_core::hid::{DeviceRoute, Dpi, PointerSpeed};
 use openlogi_hid::DpiTarget;
 
+use crate::dpi::DpiBeforeShift;
 use crate::hardware::{WriteOrder, WriteTicket};
 
 /// The precision mode of every mouse whose speed OpenLogi sets, and the
@@ -60,33 +62,48 @@ pub struct PointerSpeeds {
 #[derive(Default)]
 struct State {
     /// The target of a press that names no device.
-    selected: Option<String>,
-    online: HashMap<String, OnlineMouse>,
+    selected: Option<ConfigKey>,
+    online: HashMap<ConfigKey, OnlineMouse>,
     /// Also holds mice that are offline.
-    precision: HashSet<String>,
-    /// Mice that may still move at the precision speed: their precision mode ended,
-    /// and no write of their own speed has landed since. A reconnect writes such a
+    precision: HashSet<ConfigKey>,
+    /// Mice that may still move at a temporary speed: precision mode or a DPI shift
+    /// ended, and no restore has landed since. A reconnect writes such a
     /// mouse even when nothing is saved. Each entry has a generation, so a write
     /// that lands late cannot clear a newer entry.
-    restore: HashMap<String, u64>,
+    restore: HashMap<ConfigKey, PendingRestore>,
     restore_generation: u64,
 }
 
+struct PendingRestore {
+    restore: Restore,
+    before_shift: Option<DpiBeforeShift>,
+}
+
 impl State {
-    fn owe_restore(&mut self, key: &str) -> Restore {
+    fn owe_restore(&mut self, key: &ConfigKey, before_shift: Option<DpiBeforeShift>) -> Restore {
         self.restore_generation += 1;
-        self.restore.insert(key.to_owned(), self.restore_generation);
-        Restore {
+        let darken_led = self.precision.remove(key)
+            || self
+                .restore
+                .get(key)
+                .is_some_and(|pending| pending.restore.darken_led);
+        let restore = Restore {
             key: key.to_owned(),
             generation: self.restore_generation,
-        }
+            darken_led,
+        };
+        self.restore.insert(
+            key.to_owned(),
+            PendingRestore {
+                restore: restore.clone(),
+                before_shift,
+            },
+        );
+        restore
     }
 
-    fn pending_restore(&self, key: &str) -> Option<Restore> {
-        self.restore.get(key).map(|&generation| Restore {
-            key: key.to_owned(),
-            generation,
-        })
+    fn pending_restore(&self, key: &ConfigKey) -> Option<Restore> {
+        self.restore.get(key).map(|pending| pending.restore.clone())
     }
 }
 
@@ -150,7 +167,7 @@ pub(crate) enum PrecisionPress {
 }
 
 pub(crate) struct SpeedMouse {
-    pub(crate) key: String,
+    pub(crate) key: ConfigKey,
     pub(crate) route: DeviceRoute,
     pub(crate) saved: SavedSpeed,
 }
@@ -180,7 +197,7 @@ impl PrecisionChange {
         match self {
             Self::Unchanged => None,
             Self::Begins => Some(true),
-            Self::Ends(_) => Some(false),
+            Self::Ends(restore) => restore.darken_led.then_some(false),
         }
     }
 
@@ -189,6 +206,31 @@ impl PrecisionChange {
             Self::Ends(restore) => Some(restore),
             Self::Unchanged | Self::Begins => None,
         }
+    }
+
+    /// Reuse an owed shift's base DPI; a precision restore owes the default,
+    /// not a reading of the temporary sensor speed. Only an ordinary shift
+    /// may read the sensor before writing.
+    pub(crate) fn before_shift(
+        &self,
+        speeds: &PointerSpeeds,
+        before: DpiBeforeShift,
+    ) -> Option<DpiBeforeShift> {
+        let Some(restore) = self.restore() else {
+            return Some(before);
+        };
+        let state = speeds.lock();
+        let pending = state
+            .restore
+            .get(&restore.key)
+            .filter(|pending| pending.restore == *restore)?;
+        let dpi = pending.before_shift.as_ref().and_then(DpiBeforeShift::get);
+        if let Some(dpi) = dpi {
+            before.set(dpi);
+        } else {
+            before.clear();
+        }
+        None
     }
 
     /// Only a write that landed may settle the restore it carries.
@@ -226,8 +268,9 @@ impl SpeedWrite {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Restore {
-    key: String,
+    key: ConfigKey,
     generation: u64,
+    darken_led: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -248,11 +291,11 @@ impl PointerSpeeds {
     /// reconnects comes back in the mode it left in.
     pub(crate) fn publish(
         &self,
-        selected: Option<&str>,
+        selected: Option<&ConfigKey>,
         mice: impl IntoIterator<Item = SpeedMouse>,
     ) {
         let mut state = self.lock();
-        state.selected = selected.map(str::to_owned);
+        state.selected = selected.cloned();
         state.online = mice
             .into_iter()
             .map(|mouse| {
@@ -266,19 +309,19 @@ impl PointerSpeeds {
     /// not an online mouse that `press` acts on.
     pub(crate) fn toggle_precision(
         &self,
-        key: Option<&str>,
+        key: Option<&ConfigKey>,
         press: PrecisionPress,
     ) -> Option<(bool, SpeedWrite)> {
         let mut state = self.lock();
-        let key = key.or(state.selected.as_deref())?.to_owned();
+        let key = key.or(state.selected.as_ref())?.to_owned();
         let mouse = state.online.get(&key)?;
         let (route, saved) = (mouse.route.clone(), mouse.saved);
         if press == PrecisionPress::DpiButton && !matches!(saved, SavedSpeed::Scaled(_)) {
             return None;
         }
-        if state.precision.remove(&key) {
+        if state.precision.contains(&key) {
             // The mouse stays owed its speed until this write lands.
-            let restore = state.owe_restore(&key);
+            let restore = state.owe_restore(&key, None);
             let write = self.write(route, saved.restored(), Some(restore));
             Some((false, write))
         } else {
@@ -294,7 +337,7 @@ impl PointerSpeeds {
     /// of a mouse this returns a write for.
     pub(crate) fn reapply(
         &self,
-        key: &str,
+        key: &ConfigKey,
         route: &DeviceRoute,
         saved: SavedSpeed,
     ) -> Option<SpeedWrite> {
@@ -307,13 +350,29 @@ impl PointerSpeeds {
                 .value()
                 .map(|target| self.write(route.clone(), target, None));
         };
-        Some(self.write(route.clone(), saved.restored(), Some(restore)))
+        let target = match saved {
+            SavedSpeed::Dpi(None) => state
+                .restore
+                .get(key)
+                .and_then(|pending| pending.before_shift.as_ref())
+                .and_then(DpiBeforeShift::get)
+                .map_or_else(
+                    || saved.restored(),
+                    |dpi| SpeedTarget::Dpi(DpiTarget::Value(dpi)),
+                ),
+            _ => saved.restored(),
+        };
+        Some(self.write(route.clone(), target, Some(restore)))
     }
 
     /// Clears the pending restore unless a newer reload replaced it.
     fn restored(&self, restore: &Restore) {
         let mut state = self.lock();
-        if state.restore.get(&restore.key) == Some(&restore.generation) {
+        if state
+            .restore
+            .get(&restore.key)
+            .is_some_and(|pending| pending.restore == *restore)
+        {
             state.restore.remove(&restore.key);
         }
     }
@@ -325,7 +384,7 @@ impl PointerSpeeds {
     /// this one then settles it and darkens the LED.
     pub(crate) fn app_write(&self, route: &DeviceRoute, saved: SavedSpeed) -> SpeedPlace {
         let mut state = self.lock();
-        let keys: Vec<String> = state
+        let keys: Vec<ConfigKey> = state
             .online
             .iter()
             .filter(|(_, mouse)| mouse.route == *route && mouse.saved.same_kind(saved))
@@ -333,9 +392,9 @@ impl PointerSpeeds {
             .collect();
         let mut restore = None;
         for key in keys {
-            let was_on = state.precision.remove(&key);
+            let was_on = state.precision.contains(&key);
             if was_on || state.restore.contains_key(&key) {
-                restore = Some(state.owe_restore(&key));
+                restore = Some(state.owe_restore(&key, None));
             }
             if let Some(mouse) = state.online.get_mut(&key) {
                 mouse.saved = saved;
@@ -350,21 +409,25 @@ impl PointerSpeeds {
     /// it is owed: that write sets the DPI, and a later place would skip it.
     pub(crate) fn shift_restore(
         &self,
-        key: &str,
+        key: &ConfigKey,
         route: &DeviceRoute,
         own: Option<&Restore>,
+        before: DpiBeforeShift,
     ) -> Option<SpeedPlace> {
-        let state = self.lock();
+        let mut state = self.lock();
         let restore = state.pending_restore(key);
         if state.precision.contains(key) || restore.is_some() && restore.as_ref() != own {
             return None;
         }
-        Some(self.place(route.clone(), restore))
+        // The low write may finish after release: its older restore token must
+        // not settle the release's obligation.
+        let restore = state.owe_restore(key, Some(before));
+        Some(self.place(route.clone(), Some(restore)))
     }
 
     /// Entering host mode again loads the stored profile's DPI, so the mouse is
     /// owed the write a reconnect owes.
-    pub(crate) fn host_mode_write(&self, key: &str) -> Option<SpeedWrite> {
+    pub(crate) fn host_mode_write(&self, key: &ConfigKey) -> Option<SpeedWrite> {
         let (route, saved) = {
             let state = self.lock();
             let mouse = state.online.get(key)?;
@@ -390,8 +453,8 @@ impl PointerSpeeds {
             .find(|(_, mouse)| mouse.route == *route && matches!(mouse.saved, SavedSpeed::Dpi(_)))
             .map(|(key, _)| key.clone());
         let restore = key.and_then(|key| {
-            if state.precision.remove(&key) {
-                Some(state.owe_restore(&key))
+            if state.precision.contains(&key) {
+                Some(state.owe_restore(&key, None))
             } else {
                 state.pending_restore(&key)
             }
@@ -404,20 +467,22 @@ impl PointerSpeeds {
     /// and still does not.
     pub(crate) fn reload(
         &self,
-        change: impl Fn(&str) -> ReloadChange,
+        change: impl Fn(&ConfigKey) -> ReloadChange,
         mice: impl IntoIterator<Item = SpeedMouse>,
     ) -> Vec<SpeedWrite> {
         let mut state = self.lock();
-        let mut ended: HashSet<String> = state
+        let mut ended: HashSet<ConfigKey> = state
             .precision
-            .extract_if(|key| change(key).ends_precision())
+            .iter()
+            .filter(|key| change(key).ends_precision())
+            .cloned()
             .collect();
         // The writes are numbered while the lock is held, as every write is.
         let writes = mice
             .into_iter()
             .filter_map(|SpeedMouse { key, route, saved }| {
                 let (target, restore) = if ended.remove(&key) {
-                    (saved.restored(), Some(state.owe_restore(&key)))
+                    (saved.restored(), Some(state.owe_restore(&key, None)))
                 } else if change(&key).speed {
                     // A pending restore rides on this write: the default
                     // when the value was removed, since the mouse may still
@@ -435,18 +500,18 @@ impl PointerSpeeds {
             .collect();
         // What is left of `ended` is offline: its reconnect owes the write.
         for key in ended {
-            state.owe_restore(&key);
+            state.owe_restore(&key, None);
         }
         writes
     }
 
     #[cfg(test)]
-    pub(crate) fn restore_pending(&self, key: &str) -> bool {
+    pub(crate) fn restore_pending(&self, key: &ConfigKey) -> bool {
         self.lock().restore.contains_key(key)
     }
 
     #[cfg(test)]
-    pub(crate) fn precision(&self, key: &str) -> bool {
+    pub(crate) fn precision(&self, key: &ConfigKey) -> bool {
         self.lock().precision.contains(key)
     }
 
@@ -459,7 +524,7 @@ impl PointerSpeeds {
         self.place(route, restore).aimed(target)
     }
 
-    /// Settling a restore ends precision mode, so the LED goes dark.
+    /// A restore retains the LED obligation of the mode it ended.
     fn place(&self, route: DeviceRoute, restore: Option<Restore>) -> SpeedPlace {
         let ticket = self.order.request(&route);
         SpeedPlace {

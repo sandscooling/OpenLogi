@@ -10,7 +10,7 @@ fn level(raw: u8) -> SidetoneLevel {
 
 /// The G535's capabilities: sidetone only.
 fn headset_inventory(sidetone: bool) -> DeviceInventory {
-    let mut inventory = direct_inventory([0x0a, 0xc4, 0x00, 0x01]);
+    let mut inventory = direct_inventory([0x0a, 0xc4, 0x00, 0x01].into());
     inventory.paired[0].kind = DeviceKind::Headset;
     inventory.paired[0].capabilities = Some(Capabilities {
         sidetone,
@@ -20,7 +20,7 @@ fn headset_inventory(sidetone: bool) -> DeviceInventory {
 }
 
 fn headset_state(sidetone: bool) -> (AppState, tokio::sync::mpsc::UnboundedReceiver<Command>) {
-    state_with_inventory(Config::ephemeral(), &[headset_inventory(sidetone)])
+    state_with_inventory(Config::default(), &[headset_inventory(sidetone)])
 }
 
 fn answer_read(
@@ -87,7 +87,7 @@ fn a_release_is_inert_on_a_device_without_sidetone() {
 
 #[test]
 fn an_offline_headset_is_not_written() {
-    let mut inventory = direct_inventory([0x0a, 0xc4, 0x00, 0x01]);
+    let mut inventory = direct_inventory([0x0a, 0xc4, 0x00, 0x01].into());
     inventory.paired[0].kind = DeviceKind::Headset;
     inventory.paired[0].online = false;
     inventory.paired[0].capabilities = Some(Capabilities {
@@ -98,7 +98,7 @@ fn an_offline_headset_is_not_written() {
     let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut state = AppState::new(Sources {
         inventories: &[inventory],
-        ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
+        ..Sources::in_memory(Config::default(), &resolver, commands)
     });
     drain(&mut receiver);
     let record = state.current_record().expect("the headset is selected");
@@ -166,4 +166,57 @@ fn a_moved_settings_revision_reads_the_headset_again(cx: &mut gpui::TestAppConte
     assert_eq!(answer_read(&mut receiver, level(75)), route);
     cx.run_until_parked();
     assert_eq!(current_load(cx), Load::Ready(Arc::new(level(75))));
+}
+
+#[gpui::test]
+fn device_changes_fence_pending_sidetone_reads_and_write_receipts(cx: &mut gpui::TestAppContext) {
+    let (state, mut receiver) = headset_state(true);
+    let key = state.current_record().unwrap().device_key();
+    install(state, cx);
+    let old = drain(&mut receiver)
+        .into_iter()
+        .find_map(|command| match command {
+            Command::ReadSidetone(read) => Some(read),
+            _ => None,
+        })
+        .unwrap();
+    let mut inventory = headset_inventory(true);
+    inventory.paired[0].settings_revision = 1;
+    cx.update(|cx| {
+        AppState::apply(cx, |state| {
+            state.refresh_inventories(&[inventory.clone()], &[], &AssetResolver::new(), &[])
+        });
+    });
+    cx.run_until_parked();
+    answer_read(&mut receiver, level(75));
+    let _ = old.reply.send(Ok(level(10)));
+    cx.run_until_parked();
+    assert_eq!(current_load(cx), Load::Ready(Arc::new(level(75))));
+
+    cx.update(|cx| AppState::apply(cx, |state| state.commit_sidetone(level(40))));
+    let write = drain(&mut receiver)
+        .into_iter()
+        .find_map(|command| match command {
+            Command::SetSidetone(write) => Some(write),
+            _ => None,
+        })
+        .unwrap();
+    inventory.paired[0].settings_revision = 2;
+    cx.update(|cx| {
+        AppState::apply(cx, |state| {
+            state.refresh_inventories(&[inventory], &[], &AssetResolver::new(), &[])
+        });
+    });
+    cx.run_until_parked();
+    answer_read(&mut receiver, level(60));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        AppState::apply(cx, |state| {
+            state.apply_sidetone_written(&key, write.write, Ok(level(40)))
+        });
+    });
+    cx.run_until_parked();
+    answer_read(&mut receiver, level(60));
+    cx.run_until_parked();
+    assert_eq!(current_load(cx), Load::Ready(Arc::new(level(60))));
 }

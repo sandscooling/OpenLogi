@@ -7,10 +7,10 @@ use tracing::{debug, warn};
 
 use crate::state::devices::DeviceRecord;
 
-use super::device_key::DeviceKey;
 use super::events::StateEvents;
 use super::load::DpiLoad;
 use super::{AppState, DEFAULT_DPI, StateEvent};
+use openlogi_core::config::{ConfigKey, LinkSetting};
 
 impl AppState {
     /// HID++ `0x2201` / `0x2202`. A device without it has no DPI to read, so none
@@ -20,7 +20,7 @@ impl AppState {
         self.current_record().is_some_and(has_adjustable_dpi)
     }
 
-    pub(crate) fn retry_dpi_read(&mut self, key: &DeviceKey) -> StateEvents {
+    pub(crate) fn retry_dpi_read(&mut self, key: &ConfigKey) -> StateEvents {
         self.retry_read::<DpiInfo>(key)
     }
 
@@ -35,13 +35,13 @@ impl AppState {
         let Some(key) = self
             .current_record()
             .and_then(DeviceRecord::persistent_config_key)
-            .map(str::to_string)
+            .cloned()
         else {
             debug!("no persistent device key — DPI presets kept in memory only");
             return events;
         };
         self.config
-            .edit(|config| config.set_dpi_presets(&key, presets));
+            .edit(|config| config.edit_device(&key, |device| device.dpi_presets = presets));
         self.persist_and_reload("DPI presets");
         events
     }
@@ -51,7 +51,9 @@ impl AppState {
     pub fn dpi_presets(&self) -> Vec<Dpi> {
         self.current_record()
             .and_then(DeviceRecord::persistent_config_key)
-            .map_or_else(Default::default, |key| self.config.dpi_presets(key))
+            .map_or_else(Default::default, |key| {
+                self.config.device(key).dpi_presets.clone()
+            })
     }
     /// Without the config fallback, a device with a real configured DPI briefly
     /// (or, if the read never completes, indefinitely) showed the unrelated
@@ -70,7 +72,7 @@ impl AppState {
     }
     /// Query flights fence disconnected routes; this selected-device check prevents
     /// an old gallery card from changing the shared visible value.
-    pub(crate) fn apply_dpi_read(&mut self, key: &DeviceKey) {
+    pub(crate) fn apply_dpi_read(&mut self, key: &ConfigKey) {
         if !self.is_current_device(key) {
             return;
         }
@@ -139,7 +141,7 @@ impl AppState {
     /// newer write left.
     pub fn apply_dpi_written(
         &mut self,
-        key: &DeviceKey,
+        key: &ConfigKey,
         write: super::WriteId,
         dpi: Dpi,
         result: Result<(), WriteError>,
@@ -147,16 +149,21 @@ impl AppState {
         let Some(newest) = self.finish_ordered_device_write::<DpiInfo>(key, write) else {
             return StateEvents::none();
         };
+        let refresh = self.take_device_write_refresh::<DpiInfo>(key);
         // `None` shows the DPI the device is known to run at.
         let reported = match result {
             Ok(()) => {
-                self.pointer.reads.set_dpi_current(key, dpi);
+                if newest && !refresh {
+                    self.pointer.reads.set_dpi_current(key, dpi);
+                }
                 self.persist_dpi(key, dpi);
                 Some(dpi)
             }
             Err(WriteError::DpiNotApplied { actual, .. }) => {
                 warn!(key = %key, requested = %dpi, %actual, "device kept another DPI — not saving the request");
-                self.pointer.reads.set_dpi_current(key, actual);
+                if newest && !refresh {
+                    self.pointer.reads.set_dpi_current(key, actual);
+                }
                 Some(actual)
             }
             Err(error @ WriteError::DpiUnsupported { .. }) => {
@@ -169,7 +176,9 @@ impl AppState {
                 None
             }
         };
-        if newest && self.is_current_device(key) {
+        if refresh {
+            self.pointer.reads.refresh::<DpiInfo>(key);
+        } else if newest && self.is_current_device(key) {
             self.pointer.dpi = reported.unwrap_or_else(|| self.dpi_for_current());
         }
         StateEvent::DpiChanged(key.clone()).into()
@@ -177,20 +186,27 @@ impl AppState {
 
     /// A device with a transient identity, or one forgotten while the write was in
     /// flight, has nothing to save under.
-    fn persist_dpi(&mut self, key: &DeviceKey, dpi: Dpi) {
-        let Some(persistent_key) = self
+    fn persist_dpi(&mut self, key: &ConfigKey, dpi: Dpi) {
+        let Some((persistent_key, route_key)) = self
             .devices
             .records
             .iter()
-            .find(|record| record.config_key == key.as_str())
-            .and_then(DeviceRecord::persistent_config_key)
-            .map(str::to_string)
+            .find(|record| &record.config_key == key)
+            .and_then(|record| {
+                Some((
+                    record.persistent_config_key()?.clone(),
+                    record.route_key.clone(),
+                ))
+            })
         else {
             debug!(key = %key, "transient device DPI applied without persistence");
             return;
         };
-        self.config
-            .edit(|config| config.set_dpi(&persistent_key, dpi));
+        self.config.edit(|config| {
+            config.edit_device(&persistent_key, |device| {
+                device.set_link_setting(&route_key, LinkSetting::Dpi(Some(dpi)));
+            });
+        });
         self.persist_and_reload("DPI");
     }
 
@@ -206,7 +222,7 @@ impl AppState {
         self.for_current_device(StateEvent::DpiChanged)
     }
 
-    pub(crate) fn dpi_load_for(&self, key: &DeviceKey) -> DpiLoad {
+    pub(crate) fn dpi_load_for(&self, key: &ConfigKey) -> DpiLoad {
         self.pointer
             .reads
             .load::<DpiInfo>(key)

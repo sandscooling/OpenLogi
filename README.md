@@ -117,6 +117,8 @@ Things OpenLogi does that Options+ won't:
     </tr>
 </table>
 
+Build and edit [workflows](docs/CONFIGURATION.md#workflows) from a keyboard key, mouse button, or Actions Ring slot. Add text, shortcuts, delays, and script steps, then reorder them before saving.
+
 Per-application profiles switch with the focused app. An `[apps]` alias lets one profile follow an application across platforms.
 
 ### Pointer and scrolling
@@ -242,6 +244,21 @@ To read the script before running it, and for the AUR package, Flatpak, NixOS, a
     &nbsp;
     <a href="https://openlogi.org/download/windows-zip"><img src="https://assets.openlogi.org/brand/buttons/download-windows-zip.png" width="260" alt="Download for Windows: portable (.zip)"></a>
 </p>
+
+Or with WinGet, Scoop, or Chocolatey:
+
+```powershell
+winget install AprilNEA.OpenLogi
+```
+
+```powershell
+scoop bucket add extras
+scoop install openlogi
+```
+
+```powershell
+choco install openlogi
+```
 
 ## Usage (CLI)
 

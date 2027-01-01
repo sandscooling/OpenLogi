@@ -1,4 +1,5 @@
 use openlogi_core::config::{SMARTSHIFT_AUTO_DISENGAGE_DEFAULT, SmartShift};
+use openlogi_core::device::UnitId;
 
 use super::fn_lock::drain;
 use super::*;
@@ -45,8 +46,8 @@ fn stale_smartshift_reads_do_not_resolve_newer_writes(cx: &mut gpui::TestAppCont
     let resolver = AssetResolver::new();
     let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let state = AppState::new(Sources {
-        inventories: &[direct_inventory([0xa3, 0x93, 0xca, 0xe0])],
-        ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
+        inventories: &[direct_inventory([0xa3, 0x93, 0xca, 0xe0].into())],
+        ..Sources::in_memory(Config::default(), &resolver, commands)
     });
     install(state, cx);
     answer_smartshift_read(&mut receiver, status(SmartShiftMode::Ratchet));
@@ -54,9 +55,71 @@ fn stale_smartshift_reads_do_not_resolve_newer_writes(cx: &mut gpui::TestAppCont
 
     cx.update(|cx| AppState::update_smartshift(cx, status(SmartShiftMode::Free)));
     cx.run_until_parked();
+    let commands = drain(&mut receiver);
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, Command::ReadSmartShift(_))),
+        "confirmation must wait for the write receipt"
+    );
+    let first_write = commands
+        .into_iter()
+        .find_map(|command| match command {
+            Command::SetSmartShift(write) => Some(write),
+            _ => None,
+        })
+        .unwrap();
+    cx.update(|cx| {
+        AppState::smartshift_written(
+            cx,
+            first_write.key.clone(),
+            first_write.route.clone(),
+            first_write.write,
+            Ok(()),
+        );
+    });
+    cx.run_until_parked();
     let [first] = <[ReadSmartShift; 1]>::try_from(smartshift_reads(&mut receiver))
         .unwrap_or_else(|_| panic!("one first confirmation"));
     cx.update(|cx| AppState::update_smartshift(cx, status(SmartShiftMode::Ratchet)));
+    cx.run_until_parked();
+    let commands = drain(&mut receiver);
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, Command::ReadSmartShift(_))),
+        "replacement confirmation must wait for its receipt"
+    );
+    let second_write = commands
+        .into_iter()
+        .find_map(|command| match command {
+            Command::SetSmartShift(write) => Some(write),
+            _ => None,
+        })
+        .unwrap();
+    cx.update(|cx| {
+        AppState::smartshift_written(
+            cx,
+            first_write.key,
+            first_write.route,
+            first_write.write,
+            Ok(()),
+        );
+    });
+    cx.run_until_parked();
+    assert!(
+        smartshift_reads(&mut receiver).is_empty(),
+        "an old receipt cannot confirm a newer pick"
+    );
+    cx.update(|cx| {
+        AppState::smartshift_written(
+            cx,
+            second_write.key,
+            second_write.route,
+            second_write.write,
+            Ok(()),
+        );
+    });
     cx.run_until_parked();
     let [second] = <[ReadSmartShift; 1]>::try_from(smartshift_reads(&mut receiver))
         .unwrap_or_else(|_| panic!("one replacement confirmation"));
@@ -99,8 +162,8 @@ fn a_write_saves_only_a_threshold_the_config_loader_accepts() {
         let resolver = AssetResolver::new();
         let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut state = AppState::new(Sources {
-            inventories: &[direct_inventory([0xa3, 0x93, 0xca, 0xe0])],
-            ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
+            inventories: &[direct_inventory([0xa3, 0x93, 0xca, 0xe0].into())],
+            ..Sources::in_memory(Config::default(), &resolver, commands)
         });
         drain(&mut receiver);
         let free_spin = SmartShiftStatus {
@@ -117,7 +180,8 @@ fn a_write_saves_only_a_threshold_the_config_loader_accepts() {
 
         let persisted = state
             .config
-            .smartshift(KNOWN_MOUSE_KEY)
+            .device(&ConfigKey::legacy_model(KNOWN_MOUSE_KEY))
+            .smartshift
             .expect("the write is saved for the known mouse");
         assert!(
             SmartShift::accepts_auto_disengage(persisted.auto_disengage),
@@ -168,7 +232,7 @@ fn answer_smartshift_read(
     route
 }
 
-fn smartshift_load(cx: &gpui::TestAppContext, key: &DeviceKey) -> SmartShiftLoad {
+fn smartshift_load(cx: &gpui::TestAppContext, key: &ConfigKey) -> SmartShiftLoad {
     cx.read(|cx| {
         AppState::try_read(cx)
             .expect("state installed")
@@ -181,12 +245,12 @@ fn smartshift_load(cx: &gpui::TestAppContext, key: &DeviceKey) -> SmartShiftLoad
 /// `settings_revision`.
 #[gpui::test]
 fn a_mode_change_the_mouse_reports_re_reads_smartshift(cx: &mut gpui::TestAppContext) {
-    let unit_id = [0xa3, 0x93, 0xca, 0xe0];
+    let unit_id = UnitId::new([0xa3, 0x93, 0xca, 0xe0]);
     let resolver = AssetResolver::new();
     let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let state = AppState::new(Sources {
         inventories: &[direct_inventory(unit_id)],
-        ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
+        ..Sources::in_memory(Config::default(), &resolver, commands)
     });
     let key = state.current_record().expect("mouse").device_key();
     install(state, cx);
@@ -215,12 +279,12 @@ fn a_mode_change_the_mouse_reports_re_reads_smartshift(cx: &mut gpui::TestAppCon
 /// waiting for it.
 #[gpui::test]
 fn a_mode_change_during_a_read_starts_a_new_read(cx: &mut gpui::TestAppContext) {
-    let unit_id = [0xa3, 0x93, 0xca, 0xe0];
+    let unit_id = UnitId::new([0xa3, 0x93, 0xca, 0xe0]);
     let resolver = AssetResolver::new();
     let (commands, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let state = AppState::new(Sources {
         inventories: &[direct_inventory(unit_id)],
-        ..Sources::in_memory(Config::ephemeral(), &resolver, commands)
+        ..Sources::in_memory(Config::default(), &resolver, commands)
     });
     let key = state.current_record().expect("mouse").device_key();
     install(state, cx);

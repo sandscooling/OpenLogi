@@ -7,7 +7,7 @@ fn keyboard_state(os_layout: bool) -> (AppState, tokio::sync::mpsc::UnboundedRec
     if let Some(capabilities) = inventory.paired[0].capabilities.as_mut() {
         capabilities.os_layout = os_layout;
     }
-    state_with_inventory(Config::ephemeral(), &[inventory])
+    state_with_inventory(Config::default(), &[inventory])
 }
 
 #[test]
@@ -24,7 +24,12 @@ fn keep_os_layout_is_on_by_default_and_the_toggle_saves_and_reloads_only() {
         .to_string();
     let events = state.commit_keep_os_layout(false);
     assert_eq!(events, [StateEvent::DeviceConfigChanged(key.clone())]);
-    assert!(!state.config.keep_os_layout(&config_key));
+    assert!(
+        !state
+            .config
+            .device(&ConfigKey::legacy_model(&config_key))
+            .keep_os_layout()
+    );
     assert!(!state.current_keep_os_layout());
     let commands = drain(&mut receiver);
     assert!(

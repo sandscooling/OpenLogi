@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::*;
+use crate::app::{AppContext, AppId, AppProfileKey};
 use crate::binding::ChordId;
 use crate::bindings::{chord_members_for, chords_for};
 
@@ -15,6 +16,10 @@ fn parse(body: &str) -> Result<Config, toml::de::Error> {
 
 fn chord(name: &str) -> ChordId {
     name.parse().expect("valid chord")
+}
+
+fn mouse() -> ConfigKey {
+    ConfigKey::legacy_model("mouse")
 }
 
 const CHORDS: &str = r#"
@@ -41,10 +46,10 @@ fn a_v11_file_loads_without_chords_and_a_save_stamps_the_current_version() {
 
     let (mut config, mut file) = ConfigFile::load_from_path(&path).expect("load v11 config");
     assert_eq!(config.schema_version, SCHEMA_VERSION);
-    assert_eq!(config.effective_chords("mouse", None), BTreeMap::new());
+    assert_eq!(config.effective_chords(&mouse(), None), BTreeMap::new());
     assert_eq!(config.app_settings.chords, ChordSettings::default());
 
-    config.set_selected_device(Some("mouse".into()));
+    config.set_selected_device(Some(mouse()));
     file.save(&config).expect("save");
     let saved = fs::read_to_string(&path).expect("read saved config");
     assert!(
@@ -96,9 +101,15 @@ fn edits_patch_a_hand_spelled_chord_into_one_key_that_still_loads() {
     let shortcut = Action::CustomShortcut("Super+Tab".parse().expect("shortcut"));
 
     let (mut config, mut file) = ConfigFile::load_from_path(&path).expect("load hand spelling");
-    config.set_chord("mouse", id, Some(shortcut.clone()));
-    config.set_chord("mouse", tab, Some(Action::Paste));
-    config.set_per_app_chord("mouse", "app", id, Some(Action::Paste));
+    config.edit_device(&mouse(), |device| {
+        device.set_chord(id, Some(shortcut.clone()));
+    });
+    config.edit_device(&mouse(), |device| {
+        device.set_chord(tab, Some(Action::Paste));
+    });
+    config.edit_device(&mouse(), |device| {
+        device.set_per_app_chord(&"app".into(), id, Some(Action::Paste));
+    });
     file.save(&config).expect("save");
 
     let saved = fs::read_to_string(&path).expect("read saved config");
@@ -114,10 +125,12 @@ fn edits_patch_a_hand_spelled_chord_into_one_key_that_still_loads() {
         config.devices["mouse"].per_app_chords
     );
 
-    reloaded.set_chord("mouse", id, Some(Action::Copy));
-    reloaded.set_per_app_chord("mouse", "app", id, None);
-    reloaded.set_chord("mouse", tab, None);
-    reloaded.set_chord("mouse", id, None);
+    reloaded.edit_device(&mouse(), |device| device.set_chord(id, Some(Action::Copy)));
+    reloaded.edit_device(&mouse(), |device| {
+        device.set_per_app_chord(&"app".into(), id, None);
+    });
+    reloaded.edit_device(&mouse(), |device| device.set_chord(tab, None));
+    reloaded.edit_device(&mouse(), |device| device.set_chord(id, None));
     file.save(&reloaded).expect("save the removals");
     let saved = fs::read_to_string(&path).expect("read saved config");
     assert!(!saved.contains("chords"), "nothing left to write: {saved}");
@@ -156,15 +169,17 @@ fn an_overlay_replaces_or_removes_a_chord_for_its_application() {
     let config = parse(CHORDS).expect("parse");
     let back_forward = chord("Back+Forward");
 
-    let global = config.effective_chords("mouse", None);
+    let global = config.effective_chords(&mouse(), None);
     assert_eq!(global.get(&back_forward), Some(&Action::Copy));
     assert_eq!(global.len(), 2);
 
-    let edited = config.effective_chords("mouse", Some("com.example.Editor"));
+    let editor = AppId::from("com.example.Editor");
+    let edited = config.effective_chords(&mouse(), Some(AppContext::Foreground(&editor)));
     assert_eq!(edited.get(&back_forward), Some(&Action::Paste));
     assert_eq!(edited.len(), 2, "other chords fall through");
 
-    let off = config.effective_chords("mouse", Some("org.mozilla.firefox"));
+    let firefox = AppId::from("org.mozilla.firefox");
+    let off = config.effective_chords(&mouse(), Some(AppContext::Foreground(&firefox)));
     assert_eq!(off.get(&back_forward), None, "`None` removes the chord");
     assert_eq!(off.len(), 1);
 }
@@ -172,19 +187,24 @@ fn an_overlay_replaces_or_removes_a_chord_for_its_application() {
 #[test]
 fn a_chord_bound_to_nothing_is_no_chord() {
     let config = parse("[devices.mouse.chords]\n\"Back+Forward\" = \"None\"\n").expect("parse");
-    assert_eq!(config.effective_chords("mouse", None), BTreeMap::new());
+    assert_eq!(config.effective_chords(&mouse(), None), BTreeMap::new());
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn chords_for_is_the_effective_map_and_empty_without_a_device() {
     let config = parse(CHORDS).expect("parse");
+    let firefox = AppId::from("org.mozilla.firefox");
+    let app = Some(AppContext::Foreground(&firefox));
     assert_eq!(
-        chords_for(&config, Some("mouse"), Some("org.mozilla.firefox")),
-        config.effective_chords("mouse", Some("org.mozilla.firefox"))
+        chords_for(&config, Some(&mouse()), app),
+        config.effective_chords(&mouse(), app)
     );
     assert_eq!(chords_for(&config, None, None), BTreeMap::new());
-    assert_eq!(chords_for(&config, Some("other"), None), BTreeMap::new());
+    assert_eq!(
+        chords_for(&config, Some(&ConfigKey::legacy_model("other")), None),
+        BTreeMap::new()
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -203,7 +223,7 @@ fn members_are_the_union_across_profiles_and_ignore_a_chord_no_profile_runs() {
     )
     .expect("parse");
     assert_eq!(
-        chord_members_for(&config, "mouse"),
+        chord_members_for(&config, &mouse()),
         BTreeSet::from([
             ButtonId::Back,
             ButtonId::Forward,
@@ -211,7 +231,10 @@ fn members_are_the_union_across_profiles_and_ignore_a_chord_no_profile_runs() {
             ButtonId::MiddleClick,
         ])
     );
-    assert_eq!(chord_members_for(&config, "other"), BTreeSet::new());
+    assert_eq!(
+        chord_members_for(&config, &ConfigKey::legacy_model("other")),
+        BTreeSet::new()
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -227,11 +250,11 @@ fn with_the_hook_opted_out_a_chord_naming_an_os_hook_button_cannot_run() {
     .expect("parse");
     config.app_settings.capture_mouse_events = false;
     assert_eq!(
-        chords_for(&config, Some("mouse"), None),
+        chords_for(&config, Some(&mouse()), None),
         BTreeMap::from([(chord("GestureButton+HapticPanel"), Action::Paste)])
     );
     assert_eq!(
-        chord_members_for(&config, "mouse"),
+        chord_members_for(&config, &mouse()),
         BTreeSet::from([ButtonId::GestureButton, ButtonId::HapticPanel]),
         "Back is left native, so nothing is diverted for its chord"
     );
@@ -241,11 +264,11 @@ fn with_the_hook_opted_out_a_chord_naming_an_os_hook_button_cannot_run() {
 fn only_linux_runs_chords() {
     let config = parse(CHORDS).expect("parse");
     assert_eq!(
-        chords_for(&config, Some("mouse"), None).is_empty(),
+        chords_for(&config, Some(&mouse()), None).is_empty(),
         !chords_supported()
     );
     assert_eq!(
-        chord_members_for(&config, "mouse").is_empty(),
+        chord_members_for(&config, &mouse()).is_empty(),
         !chords_supported()
     );
 }
@@ -325,20 +348,24 @@ fn a_floating_chord_window_snaps_to_a_step_inside_the_range() {
 fn setting_chords_creates_the_entries_and_clearing_prunes_them() {
     let id = chord("Back+Forward");
     let mut config = Config::default();
-    config.set_chord("mouse", id, Some(Action::Copy));
-    config.set_per_app_chord("mouse", "app", id, Some(Action::Paste));
+    config.edit_device(&mouse(), |device| device.set_chord(id, Some(Action::Copy)));
+    config.edit_device(&mouse(), |device| {
+        device.set_per_app_chord(&"app".into(), id, Some(Action::Paste));
+    });
     assert_eq!(config.devices["mouse"].chords[&id], Action::Copy);
     assert_eq!(
         config.devices["mouse"].per_app_chords["app"][&id],
         Action::Paste
     );
 
-    config.set_per_app_chord("mouse", "app", id, None);
+    config.edit_device(&mouse(), |device| {
+        device.set_per_app_chord(&"app".into(), id, None);
+    });
     assert!(
         config.devices["mouse"].per_app_chords.is_empty(),
         "the empty application map is pruned"
     );
-    config.set_chord("mouse", id, None);
+    config.edit_device(&mouse(), |device| device.set_chord(id, None));
     assert!(config.devices["mouse"].chords.is_empty());
 }
 
@@ -346,15 +373,20 @@ fn setting_chords_creates_the_entries_and_clearing_prunes_them() {
 fn removing_a_chord_drops_only_the_app_entries_that_turned_it_off() {
     let other = chord("DpiToggle+GestureButton");
     let mut config = parse(CHORDS).expect("parse");
-    config.set_per_app_chord("mouse", "org.mozilla.firefox", other, Some(Action::Copy));
-    config.set_per_app_chord(
-        "mouse",
-        "com.example.Off",
-        chord("Back+Forward"),
-        Some(Action::None),
-    );
+    config.edit_device(&mouse(), |device| {
+        device.set_per_app_chord(&"org.mozilla.firefox".into(), other, Some(Action::Copy));
+    });
+    config.edit_device(&mouse(), |device| {
+        device.set_per_app_chord(
+            &"com.example.Off".into(),
+            chord("Back+Forward"),
+            Some(Action::None),
+        );
+    });
 
-    config.set_chord("mouse", chord("Back+Forward"), None);
+    config.edit_device(&mouse(), |device| {
+        device.set_chord(chord("Back+Forward"), None);
+    });
 
     let overlays = &config.devices["mouse"].per_app_chords;
     assert!(
@@ -377,47 +409,71 @@ fn removing_a_chord_drops_only_the_app_entries_that_turned_it_off() {
 /// elsewhere is left alone instead of showing as an empty one.
 #[test]
 fn a_chord_only_profile_is_a_profile_where_chords_run() {
-    let app = "com.example.Editor";
+    let app: AppProfileKey = "com.example.Editor".into();
     let mut config = parse(CHORDS).expect("parse");
-    config.set_per_app_binding(
-        "mouse",
-        "com.example.Both",
-        ButtonId::Back,
-        Some(Action::Copy),
-    );
-    config.set_per_app_chord(
-        "mouse",
-        "com.example.Both",
-        chord("Back+Forward"),
-        Some(Action::Paste),
-    );
+    config.edit_device(&mouse(), |device| {
+        device.set_per_app_binding(
+            &"com.example.Both".into(),
+            ButtonId::Back,
+            Some(Action::Copy),
+        );
+    });
+    config.edit_device(&mouse(), |device| {
+        device.set_per_app_chord(
+            &"com.example.Both".into(),
+            chord("Back+Forward"),
+            Some(Action::Paste),
+        );
+    });
 
-    assert_eq!(config.has_app_override("mouse", app), chords_supported());
     assert_eq!(
-        config.per_app_chord_overrides("mouse", app).is_some(),
+        config.has_app_override(&mouse(), &"com.example.Editor".into()),
+        chords_supported()
+    );
+    assert_eq!(
+        config
+            .device(&mouse())
+            .per_app_chord_overrides(&app)
+            .is_some(),
         chords_supported()
     );
     let expected: &[&str] = if chords_supported() {
-        &["com.example.Both", app, "org.mozilla.firefox"]
+        &[
+            "com.example.Both",
+            "com.example.Editor",
+            "org.mozilla.firefox",
+        ]
     } else {
         &["com.example.Both"]
     };
-    assert_eq!(config.app_profiles("mouse").collect::<Vec<_>>(), expected);
-
-    assert_eq!(config.remove_app_profile("mouse", app), chords_supported());
     assert_eq!(
-        config.devices["mouse"].per_app_chords.contains_key(app),
+        config
+            .device(&mouse())
+            .app_profiles()
+            .map(AppProfileKey::as_str)
+            .collect::<Vec<_>>(),
+        expected
+    );
+
+    let remove = |config: &mut Config, app: &AppProfileKey| {
+        config.edit_device(&mouse(), |device| device.remove_app_profile(app))
+    };
+    assert_eq!(remove(&mut config, &app), chords_supported());
+    assert_eq!(
+        config.devices["mouse"].per_app_chords.contains_key(&app),
         !chords_supported()
     );
-    assert!(config.remove_app_profile("mouse", "com.example.Both"));
+    assert!(remove(&mut config, &"com.example.Both".into()));
     assert_eq!(
         config.devices["mouse"]
             .per_app_chords
             .contains_key("com.example.Both"),
         !chords_supported()
     );
-    assert!(!config.remove_app_profile("mouse", "com.example.Absent"));
-    assert!(!config.remove_app_profile("absent", app));
+    assert!(!remove(&mut config, &"com.example.Absent".into()));
+    let absent = ConfigKey::legacy_model("absent");
+    assert!(!config.edit_device(&absent, |device| device.remove_app_profile(&app)));
+    assert!(!config.devices.contains_key(&absent));
 }
 
 #[test]

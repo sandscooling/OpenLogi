@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use openlogi_core::config::{AppSettings, Config, ConfigRevision};
+use openlogi_core::config::{AppSettings, Config, ConfigKey, ConfigRevision};
 #[cfg(test)]
 use openlogi_ipc::ChosenLight;
 use openlogi_ipc::SavedConfig;
@@ -56,6 +56,14 @@ impl Orchestrator {
 
     fn replace_config_from(&mut self, config: Config, source: ConfigSource<'_>) -> Vec<LightWrite> {
         let previous_lights = self.effective_online_lights();
+        for device in &mut self.devices {
+            if let Some(key) = device.resolve_config_key(&config)
+                && config.devices.contains_key(key.as_ref())
+            {
+                device.config_key = key.into();
+            }
+        }
+        self.follower_cookies().remember_leads(&self.devices);
         let previous = std::mem::replace(&mut self.config, config);
         self.forget_saved_light_changes(&previous, source);
         self.shared.scroll_preferences.publish(
@@ -74,17 +82,20 @@ impl Orchestrator {
         for dev in &self.devices {
             let was_enabled = dev
                 .resolve_config_key(&previous)
-                .is_some_and(|key| previous.device_enabled(key.as_str()));
+                .is_some_and(|key| previous.device(key.as_ref()).enabled);
             let enabled = dev
                 .resolve_config_key(&self.config)
-                .is_some_and(|key| self.config.device_enabled(key.as_str()));
+                .is_some_and(|key| self.config.device(key.as_ref()).enabled);
             if was_enabled
                 && !enabled
                 && let Some(route) = &dev.route
             {
                 self.shared.write_orders.disabled_keys.retire(route);
             }
-            if self.sync_disabled_keys_policy(dev)
+            let policy_changed = self.sync_disabled_keys_policy(dev);
+            if !was_enabled && enabled && dev.online {
+                self.reapply_volatile_settings(dev, &self.devices);
+            } else if policy_changed
                 && dev.online
                 && let Some(route) = &dev.route
             {
@@ -153,14 +164,14 @@ impl Orchestrator {
     fn apply_changed_pointer_speeds(&self, previous: &Config) {
         // A DPI is saved per link, so it is compared for the link each known
         // mouse is on.
-        let dpi_changed: HashSet<&str> = self
+        let dpi_changed: HashSet<&ConfigKey> = self
             .devices
             .iter()
             .filter(|dev| configured_dpi(previous, dev) != configured_dpi(&self.config, dev))
-            .map(|dev| dev.config_key.as_str())
+            .map(|dev| &dev.config_key)
             .collect();
-        let change = |key: &str| ReloadChange {
-            speed: self.config.pointer_speed(key) != previous.pointer_speed(key)
+        let change = |key: &ConfigKey| ReloadChange {
+            speed: self.config.device(key).pointer_speed != previous.device(key).pointer_speed
                 || dpi_changed.contains(key),
             assignments: assignments_changed(previous, &self.config, key),
         };
