@@ -493,3 +493,79 @@ fn a_per_app_chord_profile_naming_no_alias_fails_to_load() {
         ConfigError::UndefinedAppAlias { .. }
     );
 }
+
+/// Loading prunes entries saved under a misread serial, and the first online
+/// sighting folds a route entry into the device's own. Neither may cost a saved
+/// chord, per-app entry or click lock.
+#[test]
+fn saved_chords_and_click_lock_survive_pruning_adoption_and_a_save() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        format!(
+            r#"schema_version = {SCHEMA_VERSION}
+selected_device = "receiver:82839805:slot:1"
+
+[app_settings.click_lock]
+enabled = true
+hold_ms = 1500
+
+[app_settings.chords]
+window_ms = 80
+
+[devices."receiver:82839805:slot:1".chords]
+"Back+Forward" = "Copy"
+
+[devices."receiver:82839805:slot:1".per_app_bindings.app]
+Back = "Cut"
+
+[devices."receiver:82839805:slot:1".per_app_chords.app]
+"Back+Forward" = "None"
+"Back+MiddleClick" = "Paste"
+
+[devices."serial:x"]
+
+[devices."serial:y".chords]
+"Back+Forward" = "Undo"
+
+[devices."serial:z".per_app_chords.app]
+"Back+Forward" = "Redo"
+"#
+        ),
+    )
+    .expect("write config");
+    let (mut config, mut file) = ConfigFile::load_from_path(&path).expect("load");
+    assert!(!config.devices.contains_key("serial:x"), "pruning ran");
+    assert!(
+        config.devices.contains_key("serial:y") && config.devices.contains_key("serial:z"),
+        "chords alone are a user setting, so a one-character serial keeps its entry"
+    );
+
+    let key = crate::device_order::PhysicalDeviceKey::parse("unit:6be9d300").expect("key");
+    assert!(config.adopt_route(&key, "receiver:82839805:slot:1", None));
+    file.save(&config).expect("save");
+
+    let reloaded = Config::load_from_path(&path).expect("reload");
+    assert!(!reloaded.devices.contains_key("receiver:82839805:slot:1"));
+    assert!(reloaded.app_settings.click_lock.enabled);
+    assert_eq!(u16::from(reloaded.app_settings.click_lock.hold_ms), 1500);
+    assert_eq!(
+        reloaded.app_settings.chords.window_ms,
+        ChordWindow::from(80)
+    );
+    let device = reloaded.device(key.as_ref());
+    let side = chord("Back+Forward");
+    assert_eq!(device.chords, BTreeMap::from([(side, Action::Copy)]));
+    assert_eq!(
+        device.per_app_bindings["app"],
+        BTreeMap::from([(ButtonId::Back, Action::Cut)])
+    );
+    assert_eq!(
+        device.per_app_chords["app"],
+        BTreeMap::from([
+            (side, Action::None),
+            (chord("Back+MiddleClick"), Action::Paste)
+        ])
+    );
+}

@@ -2242,3 +2242,246 @@ fn function_key_repeats_and_release_follow_the_first_down() {
         }
     }
 }
+
+/// Back and Forward, each holding a modifier, and Back+Forward a chord that
+/// holds one too: whatever ends a press here has something to let go of.
+#[cfg(target_os = "linux")]
+fn holding_chord_maps() -> SharedHookMaps {
+    let hold = |modifier: &str| Action::HoldModifier(modifier.parse().expect("modifiers"));
+    let mut config = openlogi_core::config::Config::default();
+    config.app_settings.chords.window_ms = 150.into();
+    let key = ConfigKey::legacy_model("mouse");
+    config.edit_device(&key, |device| {
+        device.set_chord(
+            "Back+Forward".parse().expect("valid chord"),
+            Some(hold("Alt")),
+        );
+    });
+    Arc::new(RwLock::new(HookMaps {
+        chords: ChordTable::for_device(&config, Some(&key), None),
+        bindings: BTreeMap::from([
+            (ButtonId::Back, hold("Ctrl").into()),
+            (ButtonId::Forward, hold("Shift").into()),
+        ]),
+        ..HookMaps::default()
+    }))
+}
+
+/// Every press the worker reported as started and not yet as ended.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct StillHeld(Vec<super::super::button::ActivePress>);
+
+#[cfg(target_os = "linux")]
+impl StillHeld {
+    fn follow(&mut self, event: &super::super::button::ButtonRuntimeEvent) {
+        use super::super::button::ButtonRuntimeEvent;
+        match event {
+            ButtonRuntimeEvent::Started(press) => self.0.push(press.clone()),
+            ButtonRuntimeEvent::Ended { press, .. } => {
+                let held = self.0.iter().position(|held| held.token() == press.token());
+                self.0.remove(held.expect("only a started press ends"));
+            }
+            ButtonRuntimeEvent::Triggered { .. } => {}
+        }
+    }
+
+    fn controls(&self) -> Vec<PressControl> {
+        self.0.iter().map(|press| press.control().clone()).collect()
+    }
+}
+
+/// A chord member's release is lost while the chord holds a modifier. Pressing
+/// that member again ends the chord, whoever the new press belongs to, and the
+/// releases that do arrive leave nothing held.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lost_chord_member_release_leaves_nothing_held() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Next {
+        /// Still a member, so the runtime replaces the lost press itself.
+        Member,
+        /// The chord is gone and Back is native again.
+        Native,
+        /// A capture session owns Back now.
+        Diverted,
+    }
+
+    for next in [Next::Member, Next::Native, Next::Diverted] {
+        PRESSES.with_borrow_mut(|presses| *presses = ButtonPresses::default());
+        let (dispatcher, mut owner, events) = test_dispatcher();
+        let hooks = holding_chord_maps();
+        let mouse = m650_bluetooth();
+        let edge = |id, pressed| {
+            handle_button(
+                id,
+                pressed,
+                Some(&mouse),
+                &[],
+                &hooks,
+                &NO_WAKE,
+                &dispatcher,
+                || None,
+            )
+        };
+        let mut held = StillHeld::default();
+        let mut until = |expected: &[PressControl]| {
+            while held.controls() != expected {
+                let event = events.recv_timeout(Duration::from_secs(1));
+                held.follow(&event.unwrap_or_else(|_| {
+                    panic!(
+                        "{next:?}: wanted {expected:?}, still held {:?}",
+                        held.controls()
+                    )
+                }));
+            }
+        };
+        let [back, forward] = [ButtonId::Back, ButtonId::Forward].map(PressControl::Button);
+        let chord = PressControl::Chord("Back+Forward".parse().expect("valid chord"));
+
+        assert_eq!(edge(ButtonId::Back, true), EventDisposition::Suppress);
+        assert_eq!(edge(ButtonId::Forward, true), EventDisposition::Suppress);
+        until(&[back.clone(), forward.clone(), chord]);
+
+        // Back's release never arrives.
+        if next != Next::Member {
+            let mut maps = hooks.write().expect("maps");
+            maps.chords = ChordTable::default();
+            maps.bindings
+                .insert(ButtonId::Back, Action::MouseBack.into());
+            if next == Next::Diverted {
+                maps.diverted_buttons
+                    .record(&m650_session(7), &m650_route(), ButtonId::Back);
+            }
+        }
+        let disposition = match next {
+            Next::Member | Next::Diverted => EventDisposition::Suppress,
+            Next::Native => EventDisposition::PassThrough,
+        };
+        assert_eq!(edge(ButtonId::Back, true), disposition, "{next:?}");
+        if next == Next::Member {
+            until(&[forward.clone(), back]);
+        } else {
+            until(std::slice::from_ref(&forward));
+        }
+        assert_eq!(edge(ButtonId::Back, false), disposition, "{next:?}");
+        assert_eq!(edge(ButtonId::Forward, false), EventDisposition::Suppress);
+        until(&[]);
+        assert!(owner.shutdown());
+        assert_eq!(events.try_iter().count(), 0, "{next:?}");
+    }
+}
+
+/// What the callback does with the interrupt a Linux device thread ends on.
+#[cfg(target_os = "linux")]
+fn end_device_capture(dispatcher: &ActionDispatcher) {
+    PRESSES.with_borrow_mut(ButtonPresses::interrupt);
+    KEY_PRESSES.with_borrow_mut(HashMap::clear);
+    dispatcher.cancel_hook_thread_buttons();
+}
+
+/// One mouse goes away with a chord held: its thread ends the chord and both
+/// members, and a shortcut another mouse holds stays down until its release.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mouse_that_goes_away_ends_its_own_chord_and_no_other_mouses_hold() {
+    use super::super::button::{ButtonRuntimeEvent, CancelReason, EndReason};
+
+    let (dispatcher, mut owner, events) = test_dispatcher();
+    let hooks = holding_chord_maps();
+    let mouse = EventDevice {
+        vendor_id: Some(0x046d),
+        ..EventDevice::default()
+    };
+    let edge = |id, pressed| {
+        handle_button(
+            id,
+            pressed,
+            Some(&mouse),
+            &[],
+            &hooks,
+            &NO_WAKE,
+            &dispatcher,
+            || None,
+        )
+    };
+    let recv = || {
+        events
+            .recv_timeout(Duration::from_secs(1))
+            .expect("button worker should emit an event")
+    };
+    let mut held = StillHeld::default();
+
+    PRESSES.with_borrow_mut(|presses| *presses = ButtonPresses::default());
+    assert_eq!(edge(ButtonId::Back, true), EventDisposition::Suppress);
+    held.follow(&recv());
+    // Past the chord window, so the other mouse's Forward cannot join this Back.
+    let ButtonRuntimeEvent::Triggered { .. } = recv() else {
+        panic!("a lone member runs its own action once its window closes");
+    };
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            assert_eq!(edge(ButtonId::Back, true), EventDisposition::Suppress);
+            assert_eq!(edge(ButtonId::Forward, true), EventDisposition::Suppress);
+            end_device_capture(&dispatcher);
+        });
+    });
+    for _ in 0..3 {
+        held.follow(&recv());
+    }
+    assert_eq!(held.0.len(), 4, "the other mouse's chord and its members");
+    for _ in 0..3 {
+        let event = recv();
+        let ButtonRuntimeEvent::Ended { reason, .. } = &event else {
+            panic!("the thread's end only ends presses");
+        };
+        assert_eq!(*reason, EndReason::Canceled(CancelReason::SourceEnded));
+        held.follow(&event);
+    }
+    assert_eq!(held.controls(), [PressControl::Button(ButtonId::Back)]);
+
+    assert_eq!(edge(ButtonId::Back, false), EventDisposition::Suppress);
+    held.follow(&recv());
+    assert!(held.0.is_empty());
+    assert!(owner.shutdown());
+    assert_eq!(events.try_iter().count(), 0);
+}
+
+/// The interrupt is no click: it neither lets a locked button go nor strands
+/// it. The lock ends with its thread, as
+/// [`a_reinstalled_hook_starts_without_the_old_hooks_lock`] covers, and until
+/// then the next click still unlocks it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_interrupt_leaves_click_lock_to_the_next_click() {
+    let left = LeftButton::with_hold(Some(Duration::ZERO));
+    left.lock();
+    end_device_capture(&left.dispatcher);
+    assert_eq!(left.press(), EventDisposition::Suppress, "still locked");
+    assert_eq!(left.release(), EventDisposition::PassThrough, "let go");
+
+    left.set_hold(None);
+    assert_eq!(left.press(), EventDisposition::PassThrough);
+    assert_eq!(left.release(), EventDisposition::PassThrough);
+    left.assert_nothing_queued();
+}
+
+/// Left's release can be lost before the lock, or while unlocking it. Either
+/// way the next whole click ends with the button up.
+#[test]
+fn a_lost_left_release_never_leaves_the_button_locked() {
+    let left = LeftButton::with_hold(Some(FOREVER));
+    assert_eq!(left.press(), EventDisposition::PassThrough);
+    // Lost. The next click is timed from its own press, so it does not lock.
+    assert_eq!(left.press(), EventDisposition::PassThrough);
+    assert_eq!(left.release(), EventDisposition::PassThrough);
+
+    left.set_hold(Some(Duration::ZERO));
+    left.lock();
+    assert_eq!(left.press(), EventDisposition::Suppress, "unlocking");
+    // Lost again. The desktop still sees the button down until a release.
+    assert_eq!(left.press(), EventDisposition::Suppress);
+    assert_eq!(left.release(), EventDisposition::PassThrough, "let go");
+    left.assert_nothing_queued();
+}
